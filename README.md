@@ -1,0 +1,120 @@
+# HTTP
+
+**Documentation:** <https://concertalis.github.io/http/> — guides, the public contract ADR and the API reference.
+
+Typed routes on `net/http`, middleware, RFC 9457 problem responses and route
+descriptors for the Concertalis ecosystem.
+
+The package clause is `httpx`, not `http`, so a consumer imports it beside
+`net/http` without an alias (see [ADR 0001](docs/adr/0001-public-contract.md)).
+
+> **Status: v0.1.0.** The public surface is fixed by
+> [the public contract ADR](docs/adr/0001-public-contract.md) and holds for the
+> 0.1 series. Removing or renaming an identifier, or changing what an existing
+> field means, needs a major version and a new ADR. The routing stack stays on
+> native `net/http` for the reasons recorded in
+> [ADR 0002](docs/adr/0002-native-vs-fuego.md).
+
+## Module
+
+```text
+github.com/concertalis/http
+```
+
+## Quick start
+
+```go
+package main
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/concertalis/http"
+)
+
+type createUserRequest struct {
+	Name string `json:"name"`
+}
+
+type userResponse struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+func main() {
+	router := httpx.NewRouter(httpx.Config{})
+	router.Post[createUserRequest, userResponse]("/users", func(_ context.Context, in createUserRequest) (userResponse, error) {
+		return userResponse{ID: "1", Name: in.Name}, nil
+	}).Name("users.create").RequirePermission("users.write").Status(http.StatusCreated)
+
+	// The caller owns http.Server, listening, TLS, signals and shutdown.
+	_ = &http.Server{Addr: ":8080", Handler: router}
+}
+```
+
+Runnable versions of every primary entry point live in
+[`example_test.go`](example_test.go) and run as part of `go test`.
+
+## What v0.1.0 does
+
+- **Typed routes.** `Get`, `Post`, `Put`, `Patch`, `Delete` carry their input and
+  output DTOs as type arguments; `Handle` is the raw escape hatch. Patterns use
+  the Go 1.22 `http.ServeMux` syntax, and `Validate` reports registration
+  problems instead of panicking.
+- **Binding.** Path, query, header and JSON body fields are decoded from struct
+  tags, with unknown fields and trailing data rejected. `Bindings` records
+  whether each field was absent, null or present, so `validator` sees the same
+  three facts the request carried.
+- **Responses.** A typed output is JSON-encoded, or an explicit `JSON`, `HTML`,
+  `Redirect`, `Stream`, `SSE` or `NoContent` value controls the wire response.
+- **Problems.** `Problem` is an RFC 9457 body and a Go error. Failures are
+  `application/problem+json` with stable codes and never carry a stack trace or
+  the original error text.
+- **Middleware.** Named specs in execution order, plus the configured deadline,
+  trusted-proxy and CORS middleware.
+- **Descriptors.** `Router.Descriptors` describes every route; the `descriptor`
+  package projects them into intelligence `route` and `DTO` nodes with qualified
+  IDs, schema version 1, source spans and `declared` evidence.
+
+### Known limitations
+
+Multipart binding is described but not decoded in 0.1.0: a request to a route
+that declares `Upload` answers 501 `NOT_IMPLEMENTED`. `RequirePermission` records
+a requirement for inspection; `security` enforces it. OpenAPI generation,
+template rendering and persistence are other components' work.
+
+## Place in the ecosystem
+
+| | |
+|---|---|
+| Layer | web |
+| Umbrella milestone | M2 |
+| Ecosystem dependencies | `contracts`, `validator` |
+| Optional adapters | Fuego is an unpublished evidence module under `adapters/fuego` |
+| Used by | `forms`, `openapi` |
+
+Every Concertalis component works without the framework distribution, an LLM,
+MCP, a network connection or telemetry.
+
+## Development
+
+```bash
+xdrun --list
+xdrun ci
+```
+
+`xdrun ci` runs formatting, static analysis, linting, tests, security and
+vulnerability checks, and the strict documentation build. `go test -race ./...`
+runs the unit tests, the runnable examples and the `conformance` checks.
+
+Adapters can run the same contract checks against their own handler with the
+[`conformance`](conformance/conformance.go) package.
+
+## License
+
+BSD-3-Clause. See [LICENSE](LICENSE).
+
+---
+
+Part of the Concertalis ecosystem. A Phillarmonic Software project.

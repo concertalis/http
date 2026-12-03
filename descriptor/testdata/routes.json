@@ -1,0 +1,73 @@
+[
+  {
+    "schema_version": 1,
+    "id": "http/dto.descriptor_test.createuserrequest",
+    "kind": "DTO",
+    "name": "descriptor_test.createUserRequest",
+    "source": {
+      "file": "internal/users/routes.go",
+      "start_line": 12,
+      "start_column": 1,
+      "end_line": 18,
+      "end_column": 2
+    },
+    "evidence": "declared"
+  },
+  {
+    "schema_version": 1,
+    "id": "http/dto.descriptor_test.healthresponse",
+    "kind": "DTO",
+    "name": "descriptor_test.healthResponse",
+    "source": {
+      "file": "internal/health/routes.go",
+      "start_line": 8,
+      "start_column": 1,
+      "end_line": 10,
+      "end_column": 2
+    },
+    "evidence": "declared"
+  },
+  {
+    "schema_version": 1,
+    "id": "http/dto.descriptor_test.userresponse",
+    "kind": "DTO",
+    "name": "descriptor_test.userResponse",
+    "source": {
+      "file": "internal/users/routes.go",
+      "start_line": 12,
+      "start_column": 1,
+      "end_line": 18,
+      "end_column": 2
+    },
+    "evidence": "declared"
+  },
+  {
+    "schema_version": 1,
+    "id": "http/route.health.get",
+    "kind": "route",
+    "name": "health.get",
+    "source": {
+      "file": "internal/health/routes.go",
+      "start_line": 8,
+      "start_column": 1,
+      "end_line": 10,
+      "end_column": 2
+    },
+    "evidence": "declared"
+  },
+  {
+    "schema_version": 1,
+    "id": "http/route.users.create",
+    "kind": "route",
+    "name": "users.create",
+    "source": {
+      "file": "internal/users/routes.go",
+      "start_line": 12,
+      "start_column": 1,
+      "end_line": 18,
+      "end_column": 2
+    },
+    "evidence": "declared"
+  }
+]
+

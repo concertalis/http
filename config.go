@@ -1,0 +1,76 @@
+package httpx
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+)
+
+// ErrInvalidConfig is wrapped by every configuration problem NewRouter records.
+var ErrInvalidConfig = errors.New("httpx: invalid configuration")
+
+// ConfigError is one configuration problem recorded during router
+// construction. NewRouter never panics on configuration input; it records the
+// problem so Router.Validate can report it with the rest of the registration
+// errors.
+type ConfigError struct {
+	Field   string
+	Value   string
+	Problem string
+}
+
+// Error renders the field and the problem. A configured value is configuration,
+// not request data, so naming it is safe; credentials never enter Config.
+func (e *ConfigError) Error() string {
+	switch {
+	case e.Field == "":
+		return "httpx: invalid configuration: " + e.Problem
+	case e.Value == "":
+		return fmt.Sprintf("httpx: invalid configuration %s: %s", e.Field, e.Problem)
+	default:
+		return fmt.Sprintf("httpx: invalid configuration %s %q: %s", e.Field, e.Value, e.Problem)
+	}
+}
+
+// Unwrap makes every ConfigError match errors.Is(err, ErrInvalidConfig).
+func (e *ConfigError) Unwrap() error {
+	return ErrInvalidConfig
+}
+
+// Config is the router construction input. The zero value uses net/http
+// defaults and no CORS policy.
+//
+// Config is passed once to NewRouter; there is no global and no package-level
+// default router. A zero value means "unset": zero MaxBodyBytes lets net/http
+// apply its own limit, zero RequestTimeout adds no deadline, and an empty
+// TrustedProxies list ignores forwarded headers. An empty CORS.AllowedOrigins
+// writes no CORS headers at all. Every TrustedProxies entry must be a CIDR
+// prefix; an entry that does not parse is a ConfigError in Validate.
+type Config struct {
+	TrustedProxies []string
+	CORS           CORSPolicy
+	MaxBodyBytes   int64
+	MaxUploadBytes int64
+	RequestTimeout time.Duration
+}
+
+// CORSPolicy is the explicit cross-origin policy. An empty AllowedOrigins
+// writes no CORS headers at all rather than a wildcard.
+type CORSPolicy struct {
+	AllowedOrigins   []string
+	AllowedMethods   []string
+	AllowedHeaders   []string
+	AllowCredentials bool
+	MaxAge           time.Duration
+}
+
+// clone copies the slices a caller owns, so later mutation of the configuration
+// value cannot change a router that is already serving.
+func (c Config) clone() Config {
+	c.TrustedProxies = slices.Clone(c.TrustedProxies)
+	c.CORS.AllowedOrigins = slices.Clone(c.CORS.AllowedOrigins)
+	c.CORS.AllowedMethods = slices.Clone(c.CORS.AllowedMethods)
+	c.CORS.AllowedHeaders = slices.Clone(c.CORS.AllowedHeaders)
+	return c
+}

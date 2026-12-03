@@ -1,0 +1,726 @@
+# ADR 0001: The HTTP public contract
+
+- **Status:** Accepted
+- **Date:** 2026-12-02
+- **Deciders:** Phillarmonic Software
+- **Scope:** the v0.1.0 public API of `github.com/concertalis/http`
+- **Sources:** ecosystem specification §2 and §4; governance ADR 0002
+  (package names)
+
+## Context
+
+The specification gives `http` one job: "Typed routes, middleware, responses,
+OpenAPI integration", on a "native `net/http`" baseline. It also fixes the
+constraints that make the job hard:
+
+- Typed input and output contracts must describe path, query, header and body
+  sources.
+- Wire DTOs, domain entities and response models stay separate.
+- Route names are unique and stable, and a build must detect ambiguous patterns
+  and invalid bindings.
+- JSON, HTML, redirects, file and stream responses, multipart uploads and SSE
+  are explicit response types, not a single untyped writer.
+- Middleware ordering and route security are inspectable.
+- Every route descriptor carries method, pattern, handler symbol, DTO
+  references, content types, status and error schemas, auth requirements, rate
+  policy and source ranges.
+- Failures are RFC 9457 problem details with stable error codes, and no stack
+  trace or internal detail reaches a production response.
+- Deadlines, cancellation, trusted proxy settings, CORS and upload limits are
+  explicit.
+
+Two failure modes matter for the contract:
+
+- **The framework in a library.** The package quietly grows a server, a DI
+  container, a template engine and an ORM, and stops being usable from a
+  three-file service that already has its own wiring. The specification forbids
+  that: every component works without the distribution, an LLM, MCP, a network
+  connection or telemetry.
+- **The untyped escape hatch.** `map[string]any` and a stringly-typed handler
+  become the path of least resistance, and the route descriptor becomes a
+  fiction that no analyzer can trust. Typed routes have to be the easy path.
+
+The specification also contains a proposed route expression:
+
+```go
+router.Post[CreateUserRequest, UserResponse]("/users", controller.Create).
+    Name("users.create").RequirePermission("users.write").Status(201)
+```
+
+At the time of writing it is marked "proposed, not compiled". Go 1.27's generic
+methods make it compilable as written, and this ADR keeps that shape.
+
+This ADR decides what v0.1.0 publishes, the semantics the sketch does not show,
+and the rule a future addition has to pass. It is the contract the tests in the
+root package hold.
+
+## Decision
+
+### 1. One root package, named `httpx`
+
+The module publishes a single root package containing routing, middleware,
+responses, problems and route descriptors. The subpackages that later arrive
+(`adapters/fuego`, test helpers) are separate packages or separate modules; none
+of them changes a signature here.
+
+The package clause is **`httpx`**, not `http`, following governance ADR 0002.
+The module path stays `github.com/concertalis/http`. A consumer writes:
+
+```go
+import (
+    "net/http"
+
+    "github.com/concertalis/http"
+)
+
+func serve(router *httpx.Router) http.Handler { return router }
+```
+
+with no alias, which is the whole point of the decision. Checked against the
+installed toolchain:
+
+```console
+$ go version
+go version go1.27.4 darwin/arm64
+$ go list std | grep -Ex 'httpx'
+$ echo $?
+1
+```
+
+The grep matches nothing, so the identifier never shadows a standard-library
+package.
+
+### 2. The boundary
+
+`httpx` owns the transport edge and nothing beyond it:
+
+- route registration, matching and middleware composition over `net/http`;
+- decoding a typed input value from the documented request sources;
+- encoding a typed output value or an explicit response type;
+- RFC 9457 problem construction and writing;
+- the static description of every registered route.
+
+It does not own authentication or authorization (security), OpenAPI document
+generation (openapi), template rendering (libretto), persistence, configuration
+or lifecycle. Those layers use `httpx`; `httpx` does not reach into them.
+
+### 3. API sketch for v0.1.0
+
+Every exported identifier of v0.1.0 appears below. The routing and binding
+waves implement it with the same signatures, and the tests in the root package
+are the check that the sketch compiles.
+
+```go
+package httpx
+
+import (
+    "context"
+    "errors"
+    "io"
+    "net/http"
+    "time"
+
+    "github.com/concertalis/validator"
+)
+
+// --- Configuration -------------------------------------------------------
+
+type Config struct {
+    TrustedProxies []string
+    CORS           CORSPolicy
+    MaxBodyBytes   int64
+    MaxUploadBytes int64
+    RequestTimeout time.Duration
+}
+
+type CORSPolicy struct {
+    AllowedOrigins   []string
+    AllowedMethods   []string
+    AllowedHeaders   []string
+    AllowCredentials bool
+    MaxAge           time.Duration
+}
+
+// --- Routing -------------------------------------------------------------
+
+type Router struct {
+    // unexported fields
+}
+
+func NewRouter(cfg Config) *Router
+
+func (r *Router) Use(specs ...MiddlewareSpec)
+
+func (r *Router) Get[In, Out any](pattern string, h Handler[In, Out]) *Route
+func (r *Router) Post[In, Out any](pattern string, h Handler[In, Out]) *Route
+func (r *Router) Put[In, Out any](pattern string, h Handler[In, Out]) *Route
+func (r *Router) Patch[In, Out any](pattern string, h Handler[In, Out]) *Route
+func (r *Router) Delete[In, Out any](pattern string, h Handler[In, Out]) *Route
+
+func (r *Router) Handle(method, pattern string, h http.Handler) *Route
+
+func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request)
+func (r *Router) Descriptors() []RouteDescriptor
+func (r *Router) Validate() error
+
+type Handler[In, Out any] func(ctx context.Context, in In) (Out, error)
+
+type Middleware func(http.Handler) http.Handler
+
+type MiddlewareSpec struct {
+    Middleware Middleware
+    Name       string
+}
+
+// --- Route builder -------------------------------------------------------
+
+type Route struct {
+    // unexported fields
+}
+
+func (r *Route) Name(name string) *Route
+func (r *Route) HandlerSymbol(symbol string) *Route
+func (r *Route) Status(code int) *Route
+func (r *Route) RequirePermission(permission string) *Route
+func (r *Route) RatePolicy(policy string) *Route
+func (r *Route) Use(specs ...MiddlewareSpec) *Route
+func (r *Route) Origin(source SourceRange) *Route
+func (r *Route) ValidateWith[In any](validate func(in In, bindings Bindings) validator.Violations) *Route
+func (r *Route) Descriptor() RouteDescriptor
+
+// --- Responses -----------------------------------------------------------
+
+type Response interface {
+    StatusCode() int
+    Header() http.Header
+    WriteTo(w http.ResponseWriter) error
+}
+
+type JSONResponse struct {
+    Body    any
+    Headers http.Header
+    Status  int
+}
+
+func JSON(status int, body any) *JSONResponse
+func (r *JSONResponse) StatusCode() int
+func (r *JSONResponse) Header() http.Header
+func (r *JSONResponse) WriteTo(w http.ResponseWriter) error
+
+type HTMLResponse struct {
+    Headers http.Header
+    Body    []byte
+    Status  int
+}
+
+func HTML(status int, body []byte) *HTMLResponse
+func (r *HTMLResponse) StatusCode() int
+func (r *HTMLResponse) Header() http.Header
+func (r *HTMLResponse) WriteTo(w http.ResponseWriter) error
+
+type RedirectResponse struct {
+    Location string
+    Status   int
+}
+
+func Redirect(status int, location string) *RedirectResponse
+func (r *RedirectResponse) StatusCode() int
+func (r *RedirectResponse) Header() http.Header
+func (r *RedirectResponse) WriteTo(w http.ResponseWriter) error
+
+type StreamResponse struct {
+    Body        io.Reader
+    Headers     http.Header
+    ContentType string
+    Status      int
+}
+
+func Stream(status int, contentType string, body io.Reader) *StreamResponse
+func (r *StreamResponse) StatusCode() int
+func (r *StreamResponse) Header() http.Header
+func (r *StreamResponse) WriteTo(w http.ResponseWriter) error
+
+type Event struct {
+    ID   string
+    Name string
+    Data []byte
+}
+
+type SSEResponse struct {
+    Events <-chan Event
+}
+
+func SSE(events <-chan Event) *SSEResponse
+func (r *SSEResponse) StatusCode() int
+func (r *SSEResponse) Header() http.Header
+func (r *SSEResponse) WriteTo(w http.ResponseWriter) error
+
+type NoContentResponse struct{}
+
+func NoContent() *NoContentResponse
+func (r *NoContentResponse) StatusCode() int
+func (r *NoContentResponse) Header() http.Header
+func (r *NoContentResponse) WriteTo(w http.ResponseWriter) error
+
+type Upload struct {
+    Open        func() (io.ReadCloser, error)
+    Field       string
+    FileName    string
+    ContentType string
+    Size        int64
+}
+
+// --- Problem details -----------------------------------------------------
+
+type FieldProblem struct {
+    Field   string
+    Message string
+    Code    string
+    Detail  string
+}
+
+type Problem struct {
+    Type     string
+    Title    string
+    Detail   string
+    Instance string
+    Code     string
+    Errors   []FieldProblem
+    Status   int
+}
+
+func NewProblem(status int, code, title string) *Problem
+func (p *Problem) Error() string
+func (p *Problem) WithDetail(detail string) *Problem
+func (p *Problem) WithFieldProblems(problems ...FieldProblem) *Problem
+func (p *Problem) StatusCode() int
+func (p *Problem) Header() http.Header
+func (p *Problem) WriteTo(w http.ResponseWriter) error
+
+// --- Binding sources -----------------------------------------------------
+
+type Source uint8
+
+const (
+    SourcePath Source = iota + 1
+    SourceQuery
+    SourceHeader
+    SourceBody
+    SourceMultipart
+)
+
+func (s Source) String() string
+
+// --- Binding results -----------------------------------------------------
+
+type Presence uint8
+
+const (
+    PresenceAbsent Presence = iota + 1
+    PresenceNull
+    PresencePresent
+)
+
+func (p Presence) String() string
+
+type Bindings struct {
+    // unexported fields
+}
+
+func (b Bindings) Presence(field string) Presence
+
+// --- Route descriptors ---------------------------------------------------
+
+type SourceRange struct {
+    File        string
+    StartLine   uint32
+    StartColumn uint32
+    EndLine     uint32
+    EndColumn   uint32
+}
+
+type RequestDescriptor struct {
+    DTO          string
+    Sources      []Source
+    ContentTypes []string
+}
+
+type ResponseDescriptor struct {
+    DTO          string
+    ErrorSchema  string
+    Statuses     []int
+    ContentTypes []string
+}
+
+type RouteDescriptor struct {
+    Response      ResponseDescriptor
+    Name          string
+    Method        string
+    Pattern       string
+    Handler       string
+    RatePolicy    string
+    Request       RequestDescriptor
+    Permissions   []string
+    Middleware    []string
+    Source        SourceRange
+    SchemaVersion uint32
+}
+
+// --- Build errors --------------------------------------------------------
+
+var ErrInvalidRoute = errors.New("httpx: invalid route")
+
+type RouteError struct {
+    Method  string
+    Pattern string
+    Problem string
+}
+
+func (e *RouteError) Error() string
+func (e *RouteError) Unwrap() error
+
+var ErrInvalidConfig = errors.New("httpx: invalid configuration")
+
+type ConfigError struct {
+    Field   string
+    Value   string
+    Problem string
+}
+
+func (e *ConfigError) Error() string
+func (e *ConfigError) Unwrap() error
+```
+
+### 4. Semantics the sketch does not carry
+
+**Configuration.** `Config` is passed once to `NewRouter`; there is no global and
+no package-level default router. `MaxBodyBytes` bounds every request body,
+`MaxUploadBytes` bounds a multipart upload, `RequestTimeout` sets a deadline on
+the request context, and `TrustedProxies` lists the CIDRs whose
+`X-Forwarded-For` and `X-Forwarded-Proto` headers are believed. A zero value
+means "unset": zero body limit means the `net/http` default applies, zero
+timeout means no added deadline, and an empty trusted-proxy list means forwarded
+headers are ignored. `CORS` is an explicit policy, and an empty
+`AllowedOrigins` means no CORS response headers are written at all rather than a
+wildcard.
+
+The configured middleware wraps the named chain, in the order deadline, trusted
+proxy, CORS, global specs, route specs, handler:
+
+- The `RequestTimeout` deadline covers the whole request, including every
+  named middleware, and cancels the handler context. The transport writes no
+  timeout response of its own; a handler that observes the cancellation decides
+  what to return.
+- Each `TrustedProxies` entry must be a CIDR prefix. A bare address or an
+  unparseable entry is a `ConfigError` reported by `Validate`, never a panic and
+  never a silent skip. Forwarded headers are believed only when the immediate
+  peer is inside a listed prefix. The first `X-Forwarded-For` entry replaces
+  `RemoteAddr`, and an `http` or `https` `X-Forwarded-Proto` replaces the URL
+  scheme; any other value is ignored.
+- An origin is allowed by exact match or by an explicit `*`. With
+  `AllowCredentials` the request origin is echoed, because browsers reject `*`
+  together with credentials. A preflight request is answered with 204 only when
+  its origin, method and requested headers are all allowed; otherwise it falls
+  through to the router, so an unregistered `OPTIONS` surface reads as a normal
+  405. `Vary: Origin` is written whenever the request carries an `Origin`, and
+  `MaxAge` is rendered in seconds.
+
+Configuration-driven middleware has no per-route name, so it is not listed in
+`RouteDescriptor.Middleware`; the descriptor lists the printable named specs it
+wraps, global names first and route names second.
+
+**Registration.** `Get`, `Post`, `Put`, `Patch` and `Delete` are generic methods
+whose type arguments fix the input and output DTOs. `Handle` is the raw escape
+hatch for an `http.Handler` that already knows what it is doing; it registers the
+same descriptor fields but leaves the typed request and response references
+empty. A route starts unnamed, and `Validate` rejects more than one route with
+the same name, an empty or malformed pattern, a `nil` handler, and a pattern the
+router's matcher cannot build. `Route.Name` is the only way a descriptor becomes
+stable enough for another component to reference, so an unnamed route is legal
+but discouraged.
+
+**Matching.** Patterns use the Go 1.22 `net/http` syntax:
+`"GET /users/{id}"`, with `{name}` segments and a trailing `{path...}`. Matching
+is delegated to `http.ServeMux`, so the semantics are the standard library's,
+not a new dialect. A pattern that makes the mux panic is caught during
+registration and recorded as a `RouteError`, so construction never panics on
+input.
+
+**Binding.** A typed input struct declares its sources with field tags:
+`path:"id"`, `query:"page"`, `header:"If-Match"`, `json:"..."`. A field with no
+source tag participates in the JSON body, which is the default. `Source` names
+the five sources, and `RequestDescriptor.Sources` records the set a DTO
+actually uses, in the fixed order path, query, header, body, multipart. A field
+of type `Upload` (or `[]Upload`) marks a multipart endpoint and sets
+`SourceMultipart`.
+
+Decoding reads exactly one JSON object, rejects unknown fields, rejects trailing
+data, applies `MaxBodyBytes` before decoding, and never queries a database.
+Path, query and header values are parsed into string, bool, integer, unsigned,
+float, `time.Duration`, `time.Time` and slices of those; a value that does not
+parse is a 400 problem naming the field, not a panic. A field whose source is
+absent keeps its DTO zero value; the binder never invents one. Multipart
+decoding is not part of this wave: a DTO that declares `Upload` is described
+with `SourceMultipart`, and a request to such a route is answered with a 501
+`NOT_IMPLEMENTED` problem rather than a silently zero `Upload`.
+
+The binding seam keeps the three facts `validator` needs in `Bindings`: for
+every field it observed, the source name (a tag value, or the JSON name of a
+body field) maps to `PresenceAbsent`, `PresenceNull` or `PresencePresent`. The
+Go zero value is `PresencePresent` when the source supplied it, never
+`PresenceAbsent`. `Route.ValidateWith` installs the application's validation
+step over the decoded value and its bindings; the function builds
+`validator.Constraint` values and chooses `validator.Present`, `Absent` or
+`Null` from the binding, so validation sees the same three facts. Every
+returned `validator.Violation` maps to one `FieldProblem`: `Path` to `Field`,
+`Rule` to `Code`, the message key to `Message` and the rule text to `Detail`. A
+validation failure is a 422 `VALIDATION_FAILED` problem that lists every
+failing path in one response. `httpx` applies no business rule of its own;
+validation of business constraints belongs to `validator` at the application
+boundary.
+
+**Responses.** A typed handler returns `(Out, error)`. If `Out` implements
+`Response`, that value is written as-is and controls status, headers and body.
+Otherwise `Out` is JSON-encoded as `application/json` with status 200, or the
+status set by `Route.Status`. The explicit response types cover every case the
+specification names: `JSON` for a non-generic body, `HTML` for bytes produced by
+a renderer the caller owns, `Redirect` for 3xx, `Stream` for a file or an
+unbounded reader, `SSE` for a `text/event-stream` channel, and `NoContent` for
+204. A stream is never pretended to be an ordinary JSON DTO. `Upload` is the
+input counterpart for multipart; it exposes a file name, content type, size and
+an `Open` function the handler calls exactly once.
+
+**Middleware.** `Use` appends to an ordered list on the router; `Route.Use`
+appends to an ordered list on one route. Global middleware wraps the whole mux
+and route middleware wraps that route inside it, so a descriptor lists global
+names first and route names second, in execution order. Every middleware has a
+`Name`; an unnamed spec is a `RouteError` in `Validate`, because an inspectable
+order needs printable names. Standard `func(http.Handler) http.Handler` values
+are adapted as-is.
+
+**Problems.** `Problem` is both the RFC 9457 body and a Go `error`. `NewProblem`
+sets type (`about:blank` by default), title, status and stable code.
+`WithDetail` adds developer-authored detail; `WithFieldProblems` adds field-level
+entries carrying their own stable codes. `WriteTo` writes
+`application/problem+json`, and `Error` renders only the code and title, so
+logging a problem never logs a payload. `Problem` implements `Response`, so a
+handler may return it as its value or as its error.
+
+**Descriptors.** `Descriptors` returns a copy sorted by name, then method, so
+two runs over the same registrations produce the same bytes. Every descriptor
+carries `SchemaVersion: 1`. `Request.DTO` and `Response.DTO` are the Go type
+names of the typed parameters, recorded with `reflect.TypeFor` at registration;
+descriptor building does not decode or invoke anything, and this use is
+documented here as the exception the rules require. The binder also reflects
+over a DTO's fields to read its source tags and set the value a source
+supplied; it never invokes a handler, a rule or a query. `Response.ErrorSchema`
+is `"application/problem+json"`. `Source` is zero until a caller supplies source
+ranges from generated descriptors; `Route.Origin` is how such a caller attaches
+one, and a zero `SourceRange` is legal and means "not statically located", never
+"verified".
+
+### 5. Error model
+
+No function panics on input. Registration records problems instead of panicking,
+and `Router.Validate` returns them as a joined error. Every route problem
+matches `errors.Is(err, ErrInvalidRoute)`; every configuration problem matches
+`errors.Is(err, ErrInvalidConfig)`.
+
+A handler returns `error`. The transport writes a problem response in exactly
+four cases:
+
+1. The error is, or wraps, a `*Problem`: that problem is written unchanged.
+2. The error is a binding failure observed by the transport: a 400 problem with
+   code `INVALID_REQUEST` and field entries for what failed to decode, or a 413
+   problem with code `REQUEST_ENTITY_TOO_LARGE` when `MaxBodyBytes` was
+   exceeded.
+3. The route's `ValidateWith` step reports `validator.Violations`: a 422
+   problem with code `VALIDATION_FAILED` and one field entry per violation, so
+   every failing path is listed in one response.
+4. Anything else: a 500 problem with code `INTERNAL_ERROR` and a fixed title and
+   detail. The original error is not written into the body and is not formatted
+   with `%v` into `Detail`; an injected logger is the caller's business, and no
+   stack trace is ever serialized.
+
+The status in a `*Problem` is authoritative for that response; the route's
+declared status only applies to a successful typed value. Domain errors stay in
+the domain: `httpx` does not invent an error taxonomy for another component's
+rules, and a domain error is mapped to a `Problem` by the handler or by an
+adapter that knows the domain.
+
+### 6. Allowed ecosystem dependencies
+
+Matching the specification §2 row for `http`:
+
+| Component | Allowed direct ecosystem dependencies |
+|---|---|
+| `http` | `contracts`, `validator` |
+
+The root package imports `github.com/concertalis/validator` in its binding
+adapter, the one ecosystem import v0.1.0 needs; nothing else in the root package
+imports an ecosystem module. The v0.1.0 `go.mod` requires `validator v0.1.0`,
+and until that version is published a `replace` points at `../validator`; the
+replace is removed before the first tag and is not part of the released module.
+The adapter converts validator findings into `FieldProblem` values at the
+request boundary and will convert contracts diagnostics into problem entries at
+the same seam. Concretely: a validator `Violation` maps by copying its `Path`
+into `FieldProblem.Field`, its `Rule` into `FieldProblem.Code`, its message key
+into `FieldProblem.Message` and its rule text into `FieldProblem.Detail`; a
+validator field with no value maps to a `FieldProblem` whose code records
+whether the field was absent or null. A contracts `Diagnostic` will map by
+copying its `Code` into `FieldProblem.Code` and its `Symbol` into
+`FieldProblem.Field`, with the severity deciding whether the problem is 4xx or
+5xx. No validator type is re-published as part of this module's data model:
+`Route.ValidateWith` is the single exported signature that names
+`validator.Violations`, because its argument is the value validator produced.
+The validator ADR's binding contract, which expects the transport to supply
+presence, is satisfied by `Bindings` at the same seam.
+
+Nothing else may be imported: adding a third ecosystem import, a web framework,
+a router, a template engine, a database driver or the distribution fails review.
+`Fuego` stays an optional adapter in a separate module; it is not a runtime
+requirement and is never imported by the root package.
+
+### 7. Descriptor node kinds exported to the intelligence graph
+
+`httpx` exports exactly one node kind and four edge kinds, and it does so
+through `RouteDescriptor`, not by importing `intelligence`.
+
+- **Node:** `route`, with the stable qualified ID
+  `<module>/route/<name>` and `SchemaVersion: 1`. The descriptor's fields are
+  the node's properties: method, pattern, handler symbol, request and response
+  DTO references, content types, statuses, error schema, permissions, rate
+  policy and source range.
+- **Edges:** `handles` from the route to its handler symbol, `accepts` from the
+  route to its request DTO, `returns` from the route to its response DTO, and
+  `authorizes` from the route to each declared permission. A route with no
+  declared permission produces no `authorizes` edge and is exactly the
+  "explicit route security" violation §12.2 asks CI to report.
+
+Node kinds `symbol`, `type`, `dto`, `handler`, `permission` and `validator` are
+owned by the Go extractor, `contracts`, `security` and `validator`; this
+component references them but mints none of them. Descriptor-derived edges are recorded with confidence
+`declared`, never `verified static` and never `observed runtime`, because a
+registration is a claim until an analyzer proves the handler and DTO resolve.
+This package never presents a descriptor as a proof of runtime behavior.
+
+### 8. Milestone and compatibility
+
+v0.1.0 lands in M2 with the typed-route, middleware, problem and descriptor
+surface above. The first tagged release publishes exactly these identifiers. A
+following minor version may add identifiers, fields and builder methods; a
+removal, a signature change or a changed meaning for an existing field is a
+major version and needs a new ADR. The Fuego adapter prototype is a consumer of
+`Handle` and `ServeHTTP`; if it cannot be implemented without changing these
+signatures, this ADR is revised before the first tag rather than after it.
+
+## Non-goals
+
+- **A server or a CLI.** `httpx` exposes `ServeHTTP`; the caller owns
+  `http.Server`, listening, TLS, signals and shutdown. There is no `cmd/`.
+- **Authorization.** `RequirePermission` records a requirement for inspection
+  and for the security layer to enforce; it does not decide anything. A route
+  with no permission is visible as such, not silently public.
+- **OpenAPI generation.** `RouteDescriptor` is the input; producing a document
+  belongs to `openapi`, which may import `http` without a cycle.
+- **Template rendering.** `HTML` takes finished bytes. Rendering belongs to
+  `libretto` or to the caller.
+- **Database access and business validation.** Binding is structural. A handler
+  or an application service validates and persists.
+- **Reflection-based binding of arbitrary values.** v0.1.0 uses struct tags and
+  `encoding/json`; a custom decoder is an explicit adapter, not a magic
+  fallback.
+- **A global router or service locator.** Every router is constructed
+  explicitly.
+- **A framework adapter in the root module.** Fuego, and any future adapter,
+  lives behind a separate module.
+
+## Consequences
+
+The root module is no longer a leaf: `go list -m all` reports `validator` beside
+this module, which is the approved M2 dependency and the one the binding adapter
+needs. Adding `contracts` later is then still a visible architectural event
+rather than a quiet import, and the seam that consumes it is already named.
+
+The generic methods make the intended call site read exactly like the
+specification's example, at the cost of requiring Go 1.27. That is the declared
+minimum anyway. A consumer that needs a raw handler uses `Handle`; a consumer
+that wants a typed route pays nothing in ceremony.
+
+The compile probe duplicated the sketch and implemented just enough behavior to
+prove the signatures: net/http delegation, JSON binding, the response writers,
+the problem writer and the descriptor copy. The routing wave landed the real
+package and its tests, so the probe is deleted as this ADR required. The
+middleware wave landed the deadline, trusted-proxy and CORS semantics above;
+full multipart binding is still out of scope and the binding wave records that
+gap as a 501 rather than claiming it.
+
+## Amendments
+
+- **2026-12-02 — middleware wave.** Added `ErrInvalidConfig` and `ConfigError`,
+  because an invalid `TrustedProxies` CIDR is a configuration problem rather
+  than a route problem and `NewRouter` cannot return an error. Specified the
+  CORS preflight, origin-matching, `Vary`, forwarded-header and deadline
+  semantics implemented in `cors.go`, `proxy.go` and `middleware.go`. Stated
+  that configuration-driven middleware wraps the named chain without appearing
+  in `RouteDescriptor.Middleware`, which lists the printable named specs.
+
+- **2026-12-02 — release wave.** Added the `descriptor` package, and with it
+  `contracts` to the module graph. §7's "exactly one node kind" describes the
+  root package's `RouteDescriptor`; the module now also projects the `DTO` kind
+  intelligence owns, because the `accepts` and `returns` edges §7 declares need
+  a node to attach to. `descriptor.FromRoutes` emits one `route` node per named
+  registration and one `DTO` node per distinct request or response DTO
+  reference, each with a contracts qualified ID, schema version 1, a source
+  span and `declared` evidence. It mints no `handler`, `permission`, `symbol` or
+  `type` node, and it does not itself mint edges: the extractor derives them
+  from the same route descriptor. A route with no name has no stable identifier
+  and is rejected rather than given an invented one. A DTO node's span is the
+  registration that declares the reference, not the type's declaration, and a
+  zero span still means "not statically located". The root package's
+  dependency table and import boundary are unchanged; `contracts` is imported
+  only by `descriptor`.
+
+## Specification examples
+
+The specification §4 route expression compiles against this sketch. The test
+`TestSpecExampleServesCreated` mirrors it with local DTOs and a controller
+method value:
+
+```go
+type CreateUserRequest struct {
+    Name string `json:"name"`
+}
+
+type UserResponse struct {
+    ID   string `json:"id"`
+    Name string `json:"name"`
+}
+
+func (controller) Create(ctx context.Context, in CreateUserRequest) (UserResponse, error) {
+    return UserResponse{ID: "1", Name: in.Name}, nil
+}
+
+router.Post[CreateUserRequest, UserResponse]("/users", controller.Create).
+    Name("users.create").RequirePermission("users.write").Status(201)
+```
+
+One part of §4 does not translate literally and is amended here rather than in
+the specification: the specification's `controller.Create` appears as a value
+without a declared type. Go needs the method to have the exact
+`Handler[CreateUserRequest, UserResponse]` signature, which the test declares.
+No other §4 snippet exists to compile. If a later revision adds one, it is
+compiled in a test or amended here in the same change.
+
+## Validation
+
+```console
+$ test -s docs/adr/0001-public-contract.md
+$ go vet ./...
+$ go test -race ./...
+$ xdrun ci
+```
+
+The first command is the plan's check that this record is not empty. The second
+and third pass against the root package and its tests. `xdrun ci` runs the
+whole gate, including the strict documentation build that this page joins.
