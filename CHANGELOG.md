@@ -6,6 +6,16 @@ to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-03
+
+### Fixed
+
+- The module builds from the published `contracts` and `validator` modules
+  instead of `replace` directives that pointed at checkouts beside this
+  repository. A `replace` is resolved only in the main module, so the stand-ins
+  were invisible to a consumer and fatal to CI: `go build` failed with
+  "replacement directory ../contracts does not exist".
+
 ## [0.1.0] - 2026-12-02
 
 ### Added
