@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
 ### Changed
 
 - Request bodies now default to a 1 MiB limit (`DefaultMaxBodyBytes`) when

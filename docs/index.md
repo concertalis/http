@@ -5,7 +5,7 @@ problem responses and route descriptors over Go's `net/http`. It is for teams
 building Concertalis services that want the standard library underneath without
 stringly-typed handlers and responses.
 
-> **Status: v0.1.0.** The
+> **Status: v0.2.0.** The
 > [public contract ADR](adr/0001-public-contract.md) fixes the released surface,
 > and the [native-versus-Fuego ADR](adr/0002-native-vs-fuego.md) records why the
 > routing stack stays on `net/http`. The package README and the runnable

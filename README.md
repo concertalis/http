@@ -8,9 +8,9 @@ descriptors for the Concertalis ecosystem.
 The package clause is `httpx`, not `http`, so a consumer imports it beside
 `net/http` without an alias (see [ADR 0001](docs/adr/0001-public-contract.md)).
 
-> **Status: v0.1.0.** The public surface is fixed by
+> **Status: v0.2.0.** The public surface is fixed by
 > [the public contract ADR](docs/adr/0001-public-contract.md) and holds for the
-> 0.1 series. Removing or renaming an identifier, or changing what an existing
+> 0.2 series. Removing or renaming an identifier, or changing what an existing
 > field means, needs a major version and a new ADR. The routing stack stays on
 > native `net/http` for the reasons recorded in
 > [ADR 0002](docs/adr/0002-native-vs-fuego.md).
@@ -56,7 +56,7 @@ func main() {
 Runnable versions of every primary entry point live in
 [`example_test.go`](example_test.go) and run as part of `go test`.
 
-## What v0.1.0 does
+## What v0.2.0 does
 
 - **Typed routes.** `Get`, `Post`, `Put`, `Patch`, `Delete` carry their input and
   output DTOs as type arguments; `Handle` is the raw escape hatch. Patterns use
@@ -74,12 +74,12 @@ Runnable versions of every primary entry point live in
 - **Middleware.** Named specs in execution order, plus the configured deadline,
   trusted-proxy and CORS middleware.
 - **Descriptors.** `Router.Descriptors` describes every route; the `descriptor`
-  package projects them into intelligence `route` and `DTO` nodes with qualified
-  IDs, schema version 1, source spans and `declared` evidence.
+  package projects them into intelligence `route` and `DTO` nodes with
+  kind-prefixed IDs, schema version 1, source spans and `declared` evidence.
 
 ### Known limitations
 
-Multipart binding is described but not decoded in 0.1.0: a request to a route
+Multipart binding is described but not decoded in 0.2.0: a request to a route
 that declares `Upload` answers 501 `NOT_IMPLEMENTED`. `RequirePermission` records
 a requirement for inspection; `security` enforces it. OpenAPI generation,
 template rendering and persistence are other components' work.
