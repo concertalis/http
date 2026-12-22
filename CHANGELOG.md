@@ -28,7 +28,8 @@ to [Semantic Versioning](https://semver.org/).
   when called later. Anonymous functions stay empty. In package `main` the
   runtime name is `main.Func`; `HandlerSymbol` records an analyzable symbol
   there. A raw `http.Handler` other than `http.HandlerFunc` is recorded as
-  `import/path.Type.ServeHTTP`. The handler is never called.
+  `import/path.Type.ServeHTTP`, without type arguments. The handler is never
+  called.
 - An empty permission or one with surrounding whitespace is now a registration
   error: `Router.Validate` reports a `RouteError` and `GraphFromRoutes`
   rejects it. `RequirePermission` still records a requirement and enforces

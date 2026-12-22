@@ -26,6 +26,10 @@ type customHandler struct{}
 
 func (*customHandler) ServeHTTP(http.ResponseWriter, *http.Request) {}
 
+type genericRawHandler[T any] struct{ _ T }
+
+func (genericRawHandler[T]) ServeHTTP(http.ResponseWriter, *http.Request) {}
+
 // TestHandlerNameFromRuntimeCoversTheRuntimeTable pins the conversion from a
 // runtime function name to the symbol spelling intelligence uses.
 func TestHandlerNameFromRuntimeCoversTheRuntimeTable(t *testing.T) {
@@ -75,20 +79,24 @@ func TestDescriptorHandlerNamesComeFromRegistrations(t *testing.T) {
 		called = true
 	})).Name("raw_anonymous")
 	router.Handle(http.MethodGet, "/raw-custom", &customHandler{}).Name("raw_custom")
+	router.Handle(http.MethodGet, "/raw-generic", genericRawHandler[userResponse]{}).Name("raw_generic")
+	router.Handle(http.MethodGet, "/raw-generic-pointer", &genericRawHandler[map[string][]userResponse]{}).Name("raw_generic_pointer")
 
 	if err := router.Validate(); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
 	want := map[string]string{
-		"named":          module + ".namedHandler",
-		"value_method":   module + ".userController.Create",
-		"pointer_method": module + ".pointerController.Get",
-		"generic":        module + ".genericHandler",
-		"anonymous":      "",
-		"explicit":       "controller.Create",
-		"raw_named":      module + ".namedRawHandler",
-		"raw_anonymous":  "",
-		"raw_custom":     module + ".customHandler.ServeHTTP",
+		"named":               module + ".namedHandler",
+		"value_method":        module + ".userController.Create",
+		"pointer_method":      module + ".pointerController.Get",
+		"generic":             module + ".genericHandler",
+		"anonymous":           "",
+		"explicit":            "controller.Create",
+		"raw_named":           module + ".namedRawHandler",
+		"raw_anonymous":       "",
+		"raw_custom":          module + ".customHandler.ServeHTTP",
+		"raw_generic":         module + ".genericRawHandler.ServeHTTP",
+		"raw_generic_pointer": module + ".genericRawHandler.ServeHTTP",
 	}
 	for _, descriptor := range router.Descriptors() {
 		if got, ok := want[descriptor.Name]; ok && descriptor.Handler != got {

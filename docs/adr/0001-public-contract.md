@@ -734,7 +734,8 @@ gap as a 501 rather than claiming it.
   stay empty. In package `main` the name stays `main.Func` and does not match
   an analyzed symbol; `HandlerSymbol` records the analyzable one. A raw
   `http.Handler` other than `http.HandlerFunc` is recorded as
-  `import/path.Type.ServeHTTP`. The handler is never called. An empty
+  `import/path.Type.ServeHTTP`, without type arguments. The handler is never
+  called. An empty
   permission or one with surrounding whitespace is refused by `Validate` and by
   `GraphFromRoutes`. `RequirePermission` still only records a requirement and
   enforces nothing.

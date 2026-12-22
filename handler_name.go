@@ -21,7 +21,7 @@ func handlerNameForTyped(handler any) string {
 
 // handlerNameForHTTP returns the symbol spelling of a raw http.Handler. A
 // HandlerFunc uses the function's own name; any other type is named by its
-// ServeHTTP method. It never calls the handler.
+// ServeHTTP method, without type arguments. It never calls the handler.
 func handlerNameForHTTP(handler http.Handler) string {
 	if handler == nil {
 		return ""
@@ -152,7 +152,7 @@ func serveHTTPName(handlerType reflect.Type) string {
 	for handlerType.Kind() == reflect.Pointer {
 		handlerType = handlerType.Elem()
 	}
-	name := handlerType.Name()
+	name := stripBracketGroups(handlerType.Name())
 	if name == "" {
 		return ""
 	}
