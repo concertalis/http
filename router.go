@@ -101,10 +101,11 @@ func (r *Router) Delete[In, Out any](pattern string, h Handler[In, Out]) *Route 
 // leaves the typed request and response references empty.
 func (r *Router) Handle(method, pattern string, h http.Handler) *Route {
 	route := &Route{
-		router:   r,
-		method:   method,
-		pattern:  pattern,
-		response: ResponseDescriptor{ErrorSchema: "application/problem+json"},
+		router:          r,
+		method:          method,
+		pattern:         pattern,
+		response:        ResponseDescriptor{ErrorSchema: "application/problem+json"},
+		detectedHandler: handlerNameForHTTP(h),
 	}
 	if h == nil {
 		r.errs = append(r.errs, &RouteError{Method: method, Pattern: pattern, Problem: "nil handler"})
@@ -168,11 +169,12 @@ func (r *Router) Validate() error {
 
 func addRoute[In, Out any](r *Router, method, pattern string, h Handler[In, Out]) *Route {
 	route := &Route{
-		router:   r,
-		method:   method,
-		pattern:  pattern,
-		request:  describeRequest[In](),
-		response: describeResponse[Out](),
+		router:          r,
+		method:          method,
+		pattern:         pattern,
+		request:         describeRequest[In](),
+		response:        describeResponse[Out](),
+		detectedHandler: handlerNameForTyped(h),
 	}
 	if h == nil {
 		r.errs = append(r.errs, &RouteError{Method: method, Pattern: pattern, Problem: "nil handler"})
@@ -243,20 +245,22 @@ func serveTyped[In, Out any](route *Route, h Handler[In, Out], w http.ResponseWr
 // Route is a registered route and its mutable descriptor fields. Builder
 // methods return the route so a registration reads as one expression.
 type Route struct {
-	handler     http.Handler
-	router      *Router
-	validate    routeValidation
-	method      string
-	name        string
-	pattern     string
-	ratePolicy  string
-	symbol      string
-	response    ResponseDescriptor
-	request     RequestDescriptor
-	middleware  middlewareChain
-	permissions []string
-	source      SourceRange
-	status      int
+	handler         http.Handler
+	router          *Router
+	validate        routeValidation
+	method          string
+	name            string
+	pattern         string
+	ratePolicy      string
+	symbol          string
+	detectedHandler string
+	response        ResponseDescriptor
+	request         RequestDescriptor
+	middleware      middlewareChain
+	permissions     []string
+	source          SourceRange
+	status          int
+	symbolSet       bool
 }
 
 // Name sets the stable route name used in the descriptor and graph ID. A name
@@ -282,9 +286,11 @@ func (r *Route) Name(name string) *Route {
 	return r
 }
 
-// HandlerSymbol records the handler's source symbol for the descriptor.
+// HandlerSymbol records the handler's source symbol for the descriptor. It
+// always wins over the name detected from the registered function.
 func (r *Route) HandlerSymbol(symbol string) *Route {
 	r.symbol = symbol
+	r.symbolSet = true
 	return r
 }
 
@@ -328,12 +334,16 @@ func (r *Route) Descriptor() RouteDescriptor {
 	if r.status != 0 {
 		response.Statuses = []int{r.status}
 	}
+	handler := r.detectedHandler
+	if r.symbolSet || r.symbol != "" {
+		handler = r.symbol
+	}
 	return RouteDescriptor{
 		SchemaVersion: 1,
 		Name:          r.name,
 		Method:        r.method,
 		Pattern:       r.pattern,
-		Handler:       r.symbol,
+		Handler:       handler,
 		Request:       r.request.clone(),
 		Response:      response,
 		Permissions:   slices.Clone(r.permissions),
