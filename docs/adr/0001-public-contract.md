@@ -712,6 +712,37 @@ gap as a 501 rather than claiming it.
   changes the type of `descriptor.Descriptor.ID` and limits request bodies by
   default.
 
+- **2026-12-22 — route graph export.** Supersedes the node/edge ownership
+  sentence of §7: the module now emits `handler` and `permission` nodes as well
+  as `route` and `DTO`, because every edge needs a node at both ends.
+  `descriptor.GraphFromRoutes` returns a `Graph` with
+  `schema_version`, `nodes` and `edges`, and `Graph.JSON` renders that
+  deterministic object; `FromRoutes` remains the node-only projection.
+  `GraphFromRoutes` emits `handles`, `accepts`, `returns` and
+  `authorizes` edges, all `declared`, with evidence that names the route and
+  the registration file and line when `Origin` set them. Handler, permission
+  and DTO nodes carry an empty source in the graph because only the route is
+  registered at that location; the `route` node keeps its source, and
+  `FromRoutes` keeps the DTO source spans. Pointer and slice markers are
+  ignored for DTO identity so `User`, `*User`, `[]User` and `[]*User` are one
+  node named without the marker.
+- **2026-12-22 — handler names and permissions.** `RouteDescriptor.Handler` is
+  filled by default from the registered function's runtime name normalized to
+  `import/path.Func` or `import/path.Receiver.Method` (generic arguments,
+  closures and method-value `-fm` suffixes are removed or rejected);
+  `HandlerSymbol` always wins, even when called later. Anonymous functions
+  stay empty. In package `main` the name stays `main.Func` and does not match
+  an analyzed symbol; `HandlerSymbol` records the analyzable one. A raw
+  `http.Handler` other than `http.HandlerFunc` is recorded as
+  `import/path.Type.ServeHTTP`. The handler is never called. An empty
+  permission or one with surrounding whitespace is refused by `Validate` and by
+  `GraphFromRoutes`. `RequirePermission` still only records a requirement and
+  enforces nothing.
+- **2026-12-22 — producer rule for route edges.** Whoever writes a route's
+  `handles` edge must also write its `authorizes` edges. `intelligence` relies
+  on this when it treats a route with a `handles` edge and no `authorizes` edge
+  as a declared security violation.
+
 ## Specification examples
 
 The specification §4 route expression compiles against this sketch. The test

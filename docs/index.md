@@ -5,7 +5,7 @@ problem responses and route descriptors over Go's `net/http`. It is for teams
 building Concertalis services that want the standard library underneath without
 stringly-typed handlers and responses.
 
-> **Status: v0.2.0.** The
+> **Status: v0.3.0.** The
 > [public contract ADR](adr/0001-public-contract.md) fixes the released surface,
 > and the [native-versus-Fuego ADR](adr/0002-native-vs-fuego.md) records why the
 > routing stack stays on `net/http`. The package README and the runnable
@@ -23,7 +23,10 @@ declare routes and answer requests with the standard library underneath.
 - **Problem responses.** RFC 9457 problem details built from the shared
   diagnostics vocabulary in `contracts`.
 - **Route descriptors.** A description of what a router serves, which
-  `intelligence` reads instead of guessing.
+  `intelligence` reads instead of guessing: route, DTO, handler and permission
+  nodes with `handles`, `accepts`, `returns` and `authorizes` edges from
+  `descriptor.GraphFromRoutes`. Handler names are detected from the registered
+  function by default; `HandlerSymbol` overrides them.
 
 Anything that only one component consumes stays in that component. The core
 module stays dependency-light; optional adapters live in separate modules under

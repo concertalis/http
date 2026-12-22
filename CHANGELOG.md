@@ -6,6 +6,43 @@ to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
+### Added
+
+- `descriptor.Graph`, `descriptor.Edge`, `descriptor.EdgeKind`,
+  `descriptor.KindHandler`, `descriptor.KindPermission`, `GraphFromRoutes` and
+  `Graph.JSON`. The graph emits `route`, `DTO`, `handler` and `permission`
+  nodes plus `handles`, `accepts`, `returns` and `authorizes` edges, all with
+  `declared` confidence. Handler, permission and DTO nodes carry an empty
+  source because only the route registration location is known; the route node
+  keeps its source. `FromRoutes` keeps its node projection and DTO source
+  spans.
+- A checked `ExampleGraphFromRoutes` example.
+
+### Changed
+
+- `RouteDescriptor.Handler` is now filled in by default from the registered
+  function, using its runtime name normalized to `import/path.Type.Method` or
+  `import/path.Func`. An explicit `Route.HandlerSymbol` always wins, including
+  when called later. Anonymous functions stay empty. In package `main` the
+  runtime name is `main.Func`; `HandlerSymbol` records an analyzable symbol
+  there. A raw `http.Handler` other than `http.HandlerFunc` is recorded as
+  `import/path.Type.ServeHTTP`. The handler is never called.
+- An empty permission or one with surrounding whitespace is now a registration
+  error: `Router.Validate` reports a `RouteError` and `GraphFromRoutes`
+  rejects it. `RequirePermission` still records a requirement and enforces
+  nothing.
+
+### Fixed
+
+- `descriptor.FromRoutes` failed for the whole router with
+  `duplicate id "dto:..."` when one route referenced `User` and another
+  `[]User` (or `*User` or `[]*User`). Pointer and slice markers are now
+  ignored for DTO identity, and the node's `Name` is the type without the
+  markers, whichever route comes first. Two routes with the same route name are
+  still an error.
+
 ## [0.2.0] - 2026-12-22
 
 ### Changed

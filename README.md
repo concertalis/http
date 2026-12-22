@@ -8,9 +8,9 @@ descriptors for the Concertalis ecosystem.
 The package clause is `httpx`, not `http`, so a consumer imports it beside
 `net/http` without an alias (see [ADR 0001](docs/adr/0001-public-contract.md)).
 
-> **Status: v0.2.0.** The public surface is fixed by
+> **Status: v0.3.0.** The public surface is fixed by
 > [the public contract ADR](docs/adr/0001-public-contract.md) and holds for the
-> 0.2 series. Until v1.0.0, a minor version may remove or rename an identifier or
+> 0.3 series. Until v1.0.0, a minor version may remove or rename an identifier or
 > change what an existing field means; the changelog and an ADR record each such
 > change. From v1.0.0 on, that needs a major version. The routing stack stays on
 > native `net/http` for the reasons recorded in
@@ -57,7 +57,7 @@ func main() {
 Runnable versions of every primary entry point live in
 [`example_test.go`](example_test.go) and run as part of `go test`.
 
-## What v0.2.0 does
+## What v0.3.0 does
 
 - **Typed routes.** `Get`, `Post`, `Put`, `Patch`, `Delete` carry their input and
   output DTOs as type arguments; `Handle` is the raw escape hatch. Patterns use
@@ -74,16 +74,28 @@ Runnable versions of every primary entry point live in
   the original error text.
 - **Middleware.** Named specs in execution order, plus the configured deadline,
   trusted-proxy and CORS middleware.
-- **Descriptors.** `Router.Descriptors` describes every route; the `descriptor`
-  package projects them into intelligence `route` and `DTO` nodes with
-  kind-prefixed IDs, schema version 1, source spans and `declared` evidence.
+- **Descriptors.** `Router.Descriptors` describes every route, including the
+  handler name filled in from the registered function by default. An explicit
+  `HandlerSymbol` always wins. The `descriptor` package projects routes into
+  intelligence nodes and `GraphFromRoutes` adds `handler` and `permission`
+  nodes with `handles`, `accepts`, `returns` and `authorizes` edges, all
+  `declared`. Handler, permission and DTO nodes have an empty source; the route
+  keeps its registration span.
 
 ### Known limitations
 
-Multipart binding is described but not decoded in 0.2.0: a request to a route
-that declares `Upload` answers 501 `NOT_IMPLEMENTED`. `RequirePermission` records
-a requirement for inspection; `security` enforces it. OpenAPI generation,
-template rendering and persistence are other components' work.
+Multipart binding is described but not decoded in 0.3.0: a request to a route
+that declares `Upload` answers 501 `NOT_IMPLEMENTED`. `RequirePermission`
+records a requirement for inspection and enforces nothing; `security` enforces
+it. An empty permission or one with surrounding whitespace is a registration
+error.
+
+The default handler name comes from the runtime function name. An anonymous
+function has no stable name and stays empty. In package `main` the runtime name
+is `main.Func` rather than the import path, so call `HandlerSymbol` to record a
+symbol an analyzer can resolve. Middleware and the rate policy stay out of the
+graph. OpenAPI generation, template rendering and persistence are other
+components' work.
 
 ## Body limit and Go version
 
