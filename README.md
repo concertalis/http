@@ -10,8 +10,9 @@ The package clause is `httpx`, not `http`, so a consumer imports it beside
 
 > **Status: v0.2.0.** The public surface is fixed by
 > [the public contract ADR](docs/adr/0001-public-contract.md) and holds for the
-> 0.2 series. Removing or renaming an identifier, or changing what an existing
-> field means, needs a major version and a new ADR. The routing stack stays on
+> 0.2 series. Until v1.0.0, a minor version may remove or rename an identifier or
+> change what an existing field means; the changelog and an ADR record each such
+> change. From v1.0.0 on, that needs a major version. The routing stack stays on
 > native `net/http` for the reasons recorded in
 > [ADR 0002](docs/adr/0002-native-vs-fuego.md).
 
