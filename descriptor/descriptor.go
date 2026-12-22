@@ -72,7 +72,8 @@ type Descriptor struct {
 
 // FromRoutes projects route descriptors into intelligence nodes: one route node
 // per named registration and one DTO node per distinct request or response DTO
-// reference.
+// reference. Pointer and slice markers do not split a DTO: User, *User, []User
+// and []*User are one node named by the type without the markers.
 //
 // The projection is deterministic. Routes are walked in name, method and pattern
 // order, and the result is sorted by kind, then identifier, so two runs over the
@@ -124,10 +125,11 @@ func FromRoutes(routes []httpx.RouteDescriptor) ([]Descriptor, error) {
 			if dto == "" || dto == "struct {}" {
 				continue
 			}
-			if _, ok := dtos[dto]; ok {
+			name := nameWithoutPackage(dto)
+			if _, ok := dtos[name]; ok {
 				continue
 			}
-			dtoID, err := nodeID(KindDTO, nameWithoutPackage(dto))
+			dtoID, err := nodeID(KindDTO, name)
 			if err != nil {
 				return nil, fmt.Errorf("descriptor: dto %q: %w", dto, err)
 			}
@@ -135,12 +137,12 @@ func FromRoutes(routes []httpx.RouteDescriptor) ([]Descriptor, error) {
 				return nil, fmt.Errorf("descriptor: duplicate id %q", dtoID)
 			}
 			seen[dtoID] = struct{}{}
-			dtos[dto] = struct{}{}
+			dtos[name] = struct{}{}
 			descriptors = append(descriptors, Descriptor{
 				SchemaVersion: SchemaVersion,
 				ID:            dtoID,
 				Kind:          KindDTO,
-				Name:          dto,
+				Name:          name,
 				Source:        span,
 				Evidence:      EvidenceDeclared,
 			})
@@ -210,9 +212,9 @@ func spanFromRange(source httpx.SourceRange) contracts.SourceSpan {
 	}
 }
 
-// nameWithoutPackage drops a pointer or slice marker from a recorded Go type
-// name so the identifier keeps the type, not the container. The recorded name
-// itself stays in Descriptor.Name untouched.
+// nameWithoutPackage drops pointer and slice markers from a recorded Go type
+// name, so User, *User, []User and []*User are one DTO node. The normalized name
+// is what the node records in Name, whichever route comes first.
 func nameWithoutPackage(dto string) string {
 	return strings.TrimLeft(dto, "*[]")
 }
