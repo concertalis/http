@@ -48,6 +48,17 @@ Every failure leaves by the same door: a binding error, a validation failure and
 handler error all become one `*Problem`, so a single writer produces the RFC 9457
 body instead of three.
 
+## Body limit and Go version
+
+`Config.MaxBodyBytes` defaults to `DefaultMaxBodyBytes` (1 MiB) when zero, a
+positive value is the limit, and a negative value disables the limit explicitly.
+Set `MaxBodyBytes` as low as the application allows. Applications that accept
+request bodies over 1 MiB must set it explicitly.
+
+Build applications with Go 1.27.5 or later. Go 1.27.0 to 1.27.4 is affected by
+GO-2026-7038, where a crafted JSON body makes `encoding/json` build a very
+large number of error values; the body limit bounds the cost.
+
 ## Module
 
 ```text

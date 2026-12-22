@@ -693,6 +693,18 @@ gap as a 501 rather than claiming it.
   producer whose subject is a Go type name. `Validate` now also requires the ID
   prefix to name the descriptor's kind, so the two fields cannot disagree.
 
+- **2026-12-22 — request body limit.** Corrected the claim that a zero
+  `MaxBodyBytes` lets `net/http` apply its own limit: `net/http` applies no
+  limit of its own to a handler that reads the request body. `MaxBodyBytes` now
+  defaults to `DefaultMaxBodyBytes` (1 MiB) when zero. A positive value is the
+  limit as before, and a negative value disables the limit explicitly;
+  `Validate` accepts all three because they are all meaningful configuration.
+  An over-limit body still answers 413 with code `REQUEST_ENTITY_TOO_LARGE`.
+  `MaxUploadBytes` is reserved for multipart binding, which is not implemented
+  in this release, so it has no effect yet. Applications that accept request
+  bodies over 1 MiB must set `MaxBodyBytes`. Build applications with Go 1.27.5
+  or later because of GO-2026-7038.
+
 ## Specification examples
 
 The specification §4 route expression compiles against this sketch. The test

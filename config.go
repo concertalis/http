@@ -10,6 +10,10 @@ import (
 // ErrInvalidConfig is wrapped by every configuration problem NewRouter records.
 var ErrInvalidConfig = errors.New("httpx: invalid configuration")
 
+// DefaultMaxBodyBytes is the request body limit, 1 MiB, applied when
+// Config.MaxBodyBytes is zero.
+const DefaultMaxBodyBytes = 1 << 20
+
 // ConfigError is one configuration problem recorded during router
 // construction. NewRouter never panics on configuration input; it records the
 // problem so Router.Validate can report it with the rest of the registration
@@ -38,15 +42,19 @@ func (e *ConfigError) Unwrap() error {
 	return ErrInvalidConfig
 }
 
-// Config is the router construction input. The zero value uses net/http
-// defaults and no CORS policy.
+// Config is the router construction input. The zero value applies
+// DefaultMaxBodyBytes to request bodies and no CORS policy.
 //
 // Config is passed once to NewRouter; there is no global and no package-level
-// default router. A zero value means "unset": zero MaxBodyBytes lets net/http
-// apply its own limit, zero RequestTimeout adds no deadline, and an empty
-// TrustedProxies list ignores forwarded headers. An empty CORS.AllowedOrigins
-// writes no CORS headers at all. Every TrustedProxies entry must be a CIDR
-// prefix; an entry that does not parse is a ConfigError in Validate.
+// default router. A zero value means "unset": zero MaxBodyBytes applies
+// DefaultMaxBodyBytes (1 MiB), a positive MaxBodyBytes is the limit, and a
+// negative MaxBodyBytes disables the limit explicitly; Validate accepts all
+// three values. MaxUploadBytes is reserved for multipart binding, which is not
+// implemented in this release, so it has no effect yet. Zero RequestTimeout
+// adds no deadline, and an empty TrustedProxies list ignores forwarded headers.
+// An empty CORS.AllowedOrigins writes no CORS headers at all. Every
+// TrustedProxies entry must be a CIDR prefix; an entry that does not parse is a
+// ConfigError in Validate.
 type Config struct {
 	TrustedProxies []string
 	CORS           CORSPolicy

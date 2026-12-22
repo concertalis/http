@@ -88,7 +88,7 @@ func (r *Route) ValidateWith[In any](validate func(in In, bindings Bindings) val
 
 // bindRequest decodes a typed input value from path, query, header and JSON body
 // sources. Body decoding rejects unknown fields and exactly one JSON value; the
-// configured MaxBodyBytes bounds everything read.
+// default or configured MaxBodyBytes bounds everything read.
 func bindRequest[In any](route *Route, w http.ResponseWriter, req *http.Request) (In, Bindings, error) {
 	var in In
 	bindings := Bindings{fields: make(map[string]Presence)}
@@ -150,13 +150,19 @@ func bindNonStruct[In any](in *In, route *Route, w http.ResponseWriter, req *htt
 	return nil
 }
 
-// readRequestBody applies the configured body limit and reads the body once.
+// readRequestBody applies the request body limit and reads the body once. A
+// zero MaxBodyBytes uses DefaultMaxBodyBytes; a negative value disables the
+// limit explicitly.
 func readRequestBody(route *Route, w http.ResponseWriter, req *http.Request) ([]byte, error) {
 	if req.Body == nil || req.Body == http.NoBody {
 		return nil, nil
 	}
+	limit := route.router.cfg.MaxBodyBytes
+	if limit == 0 {
+		limit = DefaultMaxBodyBytes
+	}
 	var reader io.Reader = req.Body
-	if limit := route.router.cfg.MaxBodyBytes; limit > 0 {
+	if limit > 0 {
 		reader = http.MaxBytesReader(w, req.Body, limit)
 	}
 	body, err := io.ReadAll(reader)

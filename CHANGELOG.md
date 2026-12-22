@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Request bodies now default to a 1 MiB limit (`DefaultMaxBodyBytes`) when
+  `Config.MaxBodyBytes` is zero instead of being unbounded. A body over the
+  limit answers 413 with code `REQUEST_ENTITY_TOO_LARGE`. Applications that
+  accept request bodies larger than 1 MiB must now set `MaxBodyBytes`; a
+  negative value disables the limit and has to be asked for explicitly.
 - `descriptor.Descriptor.ID` is a kind-prefixed string (`route:users.create`,
   `dto:userResponse`) instead of a `contracts.QualifiedID`, and
   `descriptor.Namespace` is removed. The qualified identifier forced a route name

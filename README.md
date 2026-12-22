@@ -84,6 +84,17 @@ that declares `Upload` answers 501 `NOT_IMPLEMENTED`. `RequirePermission` record
 a requirement for inspection; `security` enforces it. OpenAPI generation,
 template rendering and persistence are other components' work.
 
+## Body limit and Go version
+
+`Config.MaxBodyBytes` defaults to `DefaultMaxBodyBytes` (1 MiB): zero applies
+that default, a positive value sets the limit, and a negative value disables it
+but has to be asked for. Set `MaxBodyBytes` as low as the application allows.
+Applications that accept request bodies over 1 MiB must set it explicitly.
+
+Build applications with Go 1.27.5 or later. Go 1.27.0 to 1.27.4 is affected by
+GO-2026-7038, where a crafted JSON body makes `encoding/json` build a very
+large number of error values; the body limit bounds the cost.
+
 ## Place in the ecosystem
 
 | | |

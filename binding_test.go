@@ -3,6 +3,7 @@ package httpx
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -72,6 +73,214 @@ func TestBindingReadsEverySource(t *testing.T) {
 	}
 	if got.Note != "hi" || got.Age != 7 {
 		t.Errorf("body source: got note %q age %d", got.Note, got.Age)
+	}
+}
+
+// bodyRouteCase registers one route of the given input shape so the same body
+// limit behavior is checked through bindRequest's struct and non-struct paths.
+type bodyRouteCase struct {
+	register func(*Router)
+	body     func(*testing.T, int) string
+	name     string
+}
+
+func bodyRouteCases() []bodyRouteCase {
+	return []bodyRouteCase{
+		{
+			name: "struct",
+			register: func(router *Router) {
+				router.Post[presenceRequest, presenceResponse]("/body", func(_ context.Context, in presenceRequest) (presenceResponse, error) {
+					return presenceResponse(in), nil
+				}).Name("body")
+			},
+			body: jsonObjectBody,
+		},
+		{
+			name: "non-struct",
+			register: func(router *Router) {
+				router.Post[[]string, presenceResponse]("/body", func(_ context.Context, _ []string) (presenceResponse, error) {
+					return presenceResponse{}, nil
+				}).Name("body")
+			},
+			body: jsonArrayBody,
+		},
+	}
+}
+
+func jsonBodyOfSize(t *testing.T, size int, prefix, suffix string) string {
+	t.Helper()
+	if size < len(prefix)+len(suffix) {
+		t.Fatalf("body size %d is smaller than the JSON wrapper", size)
+	}
+	return prefix + strings.Repeat("a", size-len(prefix)-len(suffix)) + suffix
+}
+
+func jsonObjectBody(t *testing.T, size int) string {
+	t.Helper()
+	return jsonBodyOfSize(t, size, `{"name":"`, `"}`)
+}
+
+func jsonArrayBody(t *testing.T, size int) string {
+	t.Helper()
+	return jsonBodyOfSize(t, size, `["`, `"]`)
+}
+
+func bodyPreview(body string) string {
+	const limit = 160
+	if len(body) <= limit {
+		return body
+	}
+	return body[:limit] + "...(truncated)"
+}
+
+func requireTooLargeProblem(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("over-limit body status: got %d, want 413 (body %s)", rec.Code, bodyPreview(rec.Body.String()))
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/problem+json" {
+		t.Errorf("over-limit body content type: got %q", got)
+	}
+	var problem Problem
+	if err := json.Unmarshal(rec.Body.Bytes(), &problem); err != nil {
+		t.Fatalf("decode problem: %v (body %s)", err, bodyPreview(rec.Body.String()))
+	}
+	if problem.Status != http.StatusRequestEntityTooLarge || problem.Code != "REQUEST_ENTITY_TOO_LARGE" {
+		t.Errorf("over-limit body problem: got status %d code %q", problem.Status, problem.Code)
+	}
+}
+
+func TestDefaultBodyLimitAppliesToStructAndNonStruct(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range bodyRouteCases() {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			router := NewRouter(Config{})
+			test.register(router)
+			if err := router.Validate(); err != nil {
+				t.Fatalf("Validate: %v", err)
+			}
+
+			atLimit := test.body(t, DefaultMaxBodyBytes)
+			rec := serve(t, router, http.MethodPost, "/body", atLimit)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("body at default limit status: got %d, want 200 (body %s)", rec.Code, bodyPreview(rec.Body.String()))
+			}
+
+			overLimit := test.body(t, DefaultMaxBodyBytes+1)
+			rec = serve(t, router, http.MethodPost, "/body", overLimit)
+			requireTooLargeProblem(t, rec)
+		})
+	}
+}
+
+func TestNegativeMaxBodyBytesDisablesLimit(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range bodyRouteCases() {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			router := NewRouter(Config{MaxBodyBytes: -1})
+			test.register(router)
+			if err := router.Validate(); err != nil {
+				t.Fatalf("Validate: %v", err)
+			}
+
+			large := test.body(t, 2*DefaultMaxBodyBytes)
+			rec := serve(t, router, http.MethodPost, "/body", large)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("body over default with negative MaxBodyBytes status: got %d, want 200 (body %s)", rec.Code, bodyPreview(rec.Body.String()))
+			}
+		})
+	}
+}
+
+func TestPositiveMaxBodyBytesKeepsConfiguredLimit(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range bodyRouteCases() {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			router := NewRouter(Config{MaxBodyBytes: 32})
+			test.register(router)
+			if err := router.Validate(); err != nil {
+				t.Fatalf("Validate: %v", err)
+			}
+
+			atLimit := test.body(t, 32)
+			rec := serve(t, router, http.MethodPost, "/body", atLimit)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("body at configured limit status: got %d, want 200 (body %s)", rec.Code, bodyPreview(rec.Body.String()))
+			}
+
+			overLimit := test.body(t, 33)
+			rec = serve(t, router, http.MethodPost, "/body", overLimit)
+			requireTooLargeProblem(t, rec)
+		})
+	}
+}
+
+// streamBodyReader hides the concrete reader type so httptest leaves the
+// Content-Length unset, as it is for a chunked or streamed upload.
+type streamBodyReader struct {
+	reader io.Reader
+}
+
+func (r streamBodyReader) Read(p []byte) (int, error) {
+	return r.reader.Read(p)
+}
+
+func TestStreamedBodyWithoutContentLengthIsLimited(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range bodyRouteCases() {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			router := NewRouter(Config{})
+			test.register(router)
+			if err := router.Validate(); err != nil {
+				t.Fatalf("Validate: %v", err)
+			}
+
+			for _, tc := range []struct {
+				name   string
+				size   int
+				status int
+			}{
+				{name: "at limit", size: DefaultMaxBodyBytes, status: http.StatusOK},
+				{name: "over limit", size: DefaultMaxBodyBytes + 1, status: http.StatusRequestEntityTooLarge},
+			} {
+				req := httptest.NewRequest(http.MethodPost, "/body", streamBodyReader{reader: strings.NewReader(test.body(t, tc.size))})
+				if req.ContentLength >= 0 || req.Header.Get("Content-Length") != "" {
+					t.Fatalf("%s: test setup carries Content-Length %d header %q", tc.name, req.ContentLength, req.Header.Get("Content-Length"))
+				}
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				if tc.status == http.StatusRequestEntityTooLarge {
+					requireTooLargeProblem(t, rec)
+					continue
+				}
+				if rec.Code != tc.status {
+					t.Fatalf("%s: streamed body status: got %d, want %d (body %s)", tc.name, rec.Code, tc.status, bodyPreview(rec.Body.String()))
+				}
+			}
+		})
+	}
+}
+
+func TestMaxBodyBytesConfigurationIsValid(t *testing.T) {
+	t.Parallel()
+
+	for _, limit := range []int64{-1, 0, DefaultMaxBodyBytes} {
+		router := NewRouter(Config{MaxBodyBytes: limit})
+		if err := router.Validate(); err != nil {
+			t.Errorf("MaxBodyBytes %d: Validate: %v", limit, err)
+		}
 	}
 }
 
