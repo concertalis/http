@@ -6,6 +6,15 @@ to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- `descriptor.Descriptor.ID` is a kind-prefixed string (`route:users.create`,
+  `dto:userResponse`) instead of a `contracts.QualifiedID`, and
+  `descriptor.Namespace` is removed. The qualified identifier forced a route name
+  and a DTO type name through a lowercase alphabet, which merged names differing
+  only in case and reported a duplicate ID for routes that are not duplicates.
+  `Validate` now also checks that the ID prefix names the descriptor's kind.
+
 ## [0.1.1] - 2026-12-03
 
 ### Fixed

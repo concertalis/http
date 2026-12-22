@@ -2,9 +2,10 @@
 //
 // A descriptor is a plain value projected from an httpx.RouteDescriptor. It
 // carries the four fields specification §12.1 requires of every node — a stable
-// qualified ID, a kind, a schema version and a source span — plus the evidence
-// category that says how the claim was established. Projecting a descriptor runs
-// no constructor, serves no request, reads no file and invokes no handler.
+// kind-prefixed ID, a kind, a schema version and a source span — plus the
+// evidence category that says how the claim was established. Projecting a
+// descriptor runs no constructor, serves no request, reads no file and invokes
+// no handler.
 //
 // The node kinds are the ones intelligence publishes for this layer: NodeRoute
 // ("route") and NodeDTO ("DTO") in
@@ -28,9 +29,6 @@ import (
 // SchemaVersion is the version of the descriptor vocabulary every descriptor
 // carries. It is a value, not a pointer; treat it as read-only.
 var SchemaVersion = contracts.SchemaVersion{Major: 1}
-
-// Namespace is the identifier namespace this package mints descriptors under.
-const Namespace = "http"
 
 // Kind is an intelligence node kind.
 type Kind string
@@ -64,7 +62,7 @@ const (
 
 // Descriptor is one intelligence node projected from a route descriptor.
 type Descriptor struct {
-	ID            contracts.QualifiedID
+	ID            string
 	Kind          Kind
 	Name          string
 	Evidence      Evidence
@@ -84,10 +82,13 @@ type Descriptor struct {
 // anchor when the registration carries no source range. An anonymous empty
 // struct is the conventional "no input" type and contributes no DTO node.
 //
-// A route with no name, or a name that cannot form an identifier, is an error:
-// an unnamed route has no stable identifier for another component to reference.
-// Two descriptors that would share an identifier are an error too, because a
-// duplicate ID is a broken graph rather than a warning.
+// A node ID is the node kind lowercased, a colon, then the subject verbatim:
+// route:users.create, dto:userResponse. The subject is never case-folded, so two
+// names that differ only in case stay two nodes. Container ADR 0003 §4 fixes the
+// grammar. A route with no name, or a name with surrounding whitespace, is an
+// error: an unnamed route has no stable identifier for another component to
+// reference. Two descriptors that would share an identifier are an error too,
+// because a duplicate ID is a broken graph rather than a warning.
 func FromRoutes(routes []httpx.RouteDescriptor) ([]Descriptor, error) {
 	ordered := slices.Clone(routes)
 	slices.SortFunc(ordered, compareRoutes)
@@ -96,26 +97,18 @@ func FromRoutes(routes []httpx.RouteDescriptor) ([]Descriptor, error) {
 	seen := make(map[string]struct{}, cap(descriptors))
 	dtos := make(map[string]struct{}, len(ordered))
 
-	routeID := func(name string) (contracts.QualifiedID, error) {
-		id, err := contracts.NewQualifiedID(Namespace, "route."+strings.ToLower(name))
-		if err != nil {
-			return contracts.QualifiedID{}, fmt.Errorf("descriptor: route %q: %w", name, err)
-		}
-		return id, nil
-	}
-
 	for _, route := range ordered {
 		if route.Name == "" {
 			return nil, fmt.Errorf("descriptor: %s %s: route has no name", route.Method, route.Pattern)
 		}
-		id, err := routeID(route.Name)
+		id, err := nodeID(KindRoute, route.Name)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("descriptor: route %q: %w", route.Name, err)
 		}
-		if _, duplicate := seen[id.String()]; duplicate {
-			return nil, fmt.Errorf("descriptor: duplicate id %q", id.String())
+		if _, duplicate := seen[id]; duplicate {
+			return nil, fmt.Errorf("descriptor: duplicate id %q", id)
 		}
-		seen[id.String()] = struct{}{}
+		seen[id] = struct{}{}
 		span := spanFromRange(route.Source)
 
 		descriptors = append(descriptors, Descriptor{
@@ -134,14 +127,14 @@ func FromRoutes(routes []httpx.RouteDescriptor) ([]Descriptor, error) {
 			if _, ok := dtos[dto]; ok {
 				continue
 			}
-			dtoID, err := contracts.NewQualifiedID(Namespace, "dto."+identifier(nameWithoutPackage(dto)))
+			dtoID, err := nodeID(KindDTO, nameWithoutPackage(dto))
 			if err != nil {
 				return nil, fmt.Errorf("descriptor: dto %q: %w", dto, err)
 			}
-			if _, duplicate := seen[dtoID.String()]; duplicate {
-				return nil, fmt.Errorf("descriptor: duplicate id %q", dtoID.String())
+			if _, duplicate := seen[dtoID]; duplicate {
+				return nil, fmt.Errorf("descriptor: duplicate id %q", dtoID)
 			}
-			seen[dtoID.String()] = struct{}{}
+			seen[dtoID] = struct{}{}
 			dtos[dto] = struct{}{}
 			descriptors = append(descriptors, Descriptor{
 				SchemaVersion: SchemaVersion,
@@ -158,13 +151,13 @@ func FromRoutes(routes []httpx.RouteDescriptor) ([]Descriptor, error) {
 		if c := strings.Compare(string(a.Kind), string(b.Kind)); c != 0 {
 			return c
 		}
-		return a.ID.Compare(b.ID)
+		return strings.Compare(a.ID, b.ID)
 	})
 	return descriptors, nil
 }
 
-// Validate checks that a descriptor carries every required field and that its
-// kind and evidence are part of the vocabulary.
+// Validate checks that a descriptor carries every required field, that its ID
+// names its kind and that its kind and evidence are part of the vocabulary.
 func (d Descriptor) Validate() error {
 	if err := d.SchemaVersion.Validate(); err != nil {
 		return fmt.Errorf("descriptor: schema_version: %w", err)
@@ -172,13 +165,13 @@ func (d Descriptor) Validate() error {
 	if d.SchemaVersion.Major != SchemaVersion.Major {
 		return fmt.Errorf("descriptor: schema_version: %s is not %s", d.SchemaVersion, SchemaVersion)
 	}
-	if err := d.ID.Validate(); err != nil {
-		return fmt.Errorf("descriptor: id: %w", err)
-	}
 	switch d.Kind {
 	case KindRoute, KindDTO:
 	default:
 		return fmt.Errorf("descriptor: kind: unknown node kind %q", d.Kind)
+	}
+	if err := validateID(d.ID, d.Kind); err != nil {
+		return fmt.Errorf("descriptor: id: %w", err)
 	}
 	if strings.TrimSpace(d.Name) == "" {
 		return errors.New("descriptor: name: must not be empty")
@@ -224,24 +217,35 @@ func nameWithoutPackage(dto string) string {
 	return strings.TrimLeft(dto, "*[]")
 }
 
-// identifier folds a Go type name into the qualified-identifier alphabet:
-// lowercase letters, digits, dot, dash and underscore. Every run outside that
-// alphabet becomes one dot, and leading or trailing separators are trimmed, so
-// "*httpx.User" and "map[string]string" both project to a legal name.
-func identifier(name string) string {
-	var out strings.Builder
-	pending := false
-	for _, r := range strings.ToLower(name) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '_', r == '-', r == '.':
-			if pending && out.Len() > 0 {
-				out.WriteByte('.')
-			}
-			pending = false
-			out.WriteRune(r)
-		default:
-			pending = true
-		}
+// nodeID builds <kind-prefix>:<subject>. The subject is used verbatim, which is
+// what keeps *app.UserService and app.UserService apart; a name with whitespace
+// around it is refused because the graph cannot show the difference.
+func nodeID(kind Kind, subject string) (string, error) {
+	if subject == "" || subject != strings.TrimSpace(subject) {
+		return "", errors.New("want a non-empty name without surrounding whitespace")
 	}
-	return strings.Trim(out.String(), "._-")
+	return kindPrefix(kind) + ":" + subject, nil
+}
+
+// kindPrefix is the node kind lowercased with spaces replaced by hyphens, so
+// intelligence's "DTO" becomes "dto" and "config key" would become "config-key".
+func kindPrefix(kind Kind) string {
+	return strings.ReplaceAll(strings.ToLower(string(kind)), " ", "-")
+}
+
+// validateID checks that an ID names the kind the descriptor claims and carries
+// a subject. Splitting at the first colon is the rule container ADR 0003 §4
+// states; nothing after it is read as structure.
+func validateID(id string, kind Kind) error {
+	prefix, subject, ok := strings.Cut(id, ":")
+	if !ok {
+		return errors.New("want <kind>:<subject>")
+	}
+	if want := kindPrefix(kind); prefix != want {
+		return fmt.Errorf("prefix %q is not %q for kind %q", prefix, want, kind)
+	}
+	if strings.TrimSpace(subject) == "" {
+		return errors.New("want a subject after the kind prefix")
+	}
+	return nil
 }

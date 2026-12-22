@@ -128,7 +128,7 @@ func TestJSONIsByteStable(t *testing.T) {
 }
 
 // TestEveryDescriptorCarriesTheRequiredFields covers the second acceptance
-// criterion: a schema version, a qualified ID, a source span and an evidence
+// criterion: a schema version, a kind-prefixed ID, a source span and an evidence
 // category on every node.
 func TestEveryDescriptorCarriesTheRequiredFields(t *testing.T) {
 	descriptors := project(t, routes(t))
@@ -141,8 +141,8 @@ func TestEveryDescriptorCarriesTheRequiredFields(t *testing.T) {
 		if err := node.Validate(); err != nil {
 			t.Errorf("%q: %v", node.Name, err)
 		}
-		if node.ID.IsZero() {
-			t.Errorf("%q: empty qualified ID", node.Name)
+		if node.ID == "" {
+			t.Errorf("%q: empty node ID", node.Name)
 		}
 		wantVersion := contracts.SchemaVersion{Major: 1}
 		if node.SchemaVersion != wantVersion {
@@ -248,19 +248,41 @@ func TestDuplicateRouteNamesAreRejected(t *testing.T) {
 	}
 }
 
+// TestUnprojectableRouteNameIsRejected keeps a name that would read differently
+// from the node ID out of the graph: surrounding whitespace is invisible.
 func TestUnprojectableRouteNameIsRejected(t *testing.T) {
 	router := httpx.NewRouter(httpx.Config{})
-	router.Handle(http.MethodGet, "/one", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).Name("routes same")
+	router.Handle(http.MethodGet, "/one", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).Name(" routes.same")
 
 	if _, err := descriptor.FromRoutes(router.Descriptors()); err == nil {
-		t.Fatal("FromRoutes accepted a route name that cannot form an identifier")
+		t.Fatal("FromRoutes accepted a route name with surrounding whitespace")
+	}
+}
+
+// TestCaseDistinctRouteNamesStayDistinct is the reason the ID is not a
+// contracts.QualifiedID: lowercasing a name to fit that alphabet collapses two
+// routes into one identifier and reports a duplicate that does not exist.
+func TestCaseDistinctRouteNamesStayDistinct(t *testing.T) {
+	router := httpx.NewRouter(httpx.Config{})
+	router.Handle(http.MethodGet, "/one", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).Name("routes.same")
+	router.Handle(http.MethodGet, "/two", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).Name("Routes.Same")
+
+	ids := map[string]struct{}{}
+	for _, node := range project(t, router.Descriptors()) {
+		if node.Kind != descriptor.KindRoute {
+			continue
+		}
+		ids[node.ID] = struct{}{}
+	}
+	if len(ids) != 2 {
+		t.Errorf("route IDs = %v, want two distinct IDs", ids)
 	}
 }
 
 func TestValidateRejectsIncompleteDescriptor(t *testing.T) {
 	valid := descriptor.Descriptor{
 		SchemaVersion: descriptor.SchemaVersion,
-		ID:            contracts.QualifiedID{Namespace: "http", Name: "route.users.create"},
+		ID:            "route:users.create",
 		Kind:          descriptor.KindRoute,
 		Name:          "users.create",
 		Source:        contracts.SourceSpan{File: "routes.go", StartLine: 3},
@@ -271,7 +293,11 @@ func TestValidateRejectsIncompleteDescriptor(t *testing.T) {
 	}
 
 	tests := map[string]func(*descriptor.Descriptor){
-		"zero id":          func(d *descriptor.Descriptor) { d.ID = contracts.QualifiedID{} },
+		"zero id":           func(d *descriptor.Descriptor) { d.ID = "" },
+		"id without a kind": func(d *descriptor.Descriptor) { d.ID = "users.create" },
+		"id for another kind": func(d *descriptor.Descriptor) {
+			d.ID = "dto:users.create"
+		},
 		"unknown kind":     func(d *descriptor.Descriptor) { d.Kind = "service" },
 		"empty name":       func(d *descriptor.Descriptor) { d.Name = "" },
 		"unknown evidence": func(d *descriptor.Descriptor) { d.Evidence = "certain" },

@@ -681,6 +681,18 @@ gap as a 501 rather than claiming it.
   dependency table and import boundary are unchanged; `contracts` is imported
   only by `descriptor`.
 
+- **2026-12-03 — node ID grammar.** `descriptor.Descriptor.ID` is a `string`
+  rendered as `<kind-prefix>:<subject>` (`route:users.create`, `dto:userResponse`)
+  instead of a `contracts.QualifiedID`, and `descriptor.Namespace` is gone. A
+  qualified ID restricts both parts to a lowercase identifier alphabet, so the
+  projection had to case-fold a route name and fold a DTO type name into that
+  alphabet. Two routes named `routes.same` and `Routes.Same` were then rejected
+  as a duplicate ID when the graph had no duplicate, and a DTO node's ID no
+  longer spelled the type it named. The grammar, and why a `QualifiedID` cannot
+  carry the subject, is fixed in container ADR 0003 §4; container is the first
+  producer whose subject is a Go type name. `Validate` now also requires the ID
+  prefix to name the descriptor's kind, so the two fields cannot disagree.
+
 ## Specification examples
 
 The specification §4 route expression compiles against this sketch. The test

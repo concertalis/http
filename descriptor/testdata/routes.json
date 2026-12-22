@@ -1,7 +1,7 @@
 [
   {
     "schema_version": 1,
-    "id": "http/dto.descriptor_test.createuserrequest",
+    "id": "dto:descriptor_test.createUserRequest",
     "kind": "DTO",
     "name": "descriptor_test.createUserRequest",
     "source": {
@@ -15,7 +15,7 @@
   },
   {
     "schema_version": 1,
-    "id": "http/dto.descriptor_test.healthresponse",
+    "id": "dto:descriptor_test.healthResponse",
     "kind": "DTO",
     "name": "descriptor_test.healthResponse",
     "source": {
@@ -29,7 +29,7 @@
   },
   {
     "schema_version": 1,
-    "id": "http/dto.descriptor_test.userresponse",
+    "id": "dto:descriptor_test.userResponse",
     "kind": "DTO",
     "name": "descriptor_test.userResponse",
     "source": {
@@ -43,7 +43,7 @@
   },
   {
     "schema_version": 1,
-    "id": "http/route.health.get",
+    "id": "route:health.get",
     "kind": "route",
     "name": "health.get",
     "source": {
@@ -57,7 +57,7 @@
   },
   {
     "schema_version": 1,
-    "id": "http/route.users.create",
+    "id": "route:users.create",
     "kind": "route",
     "name": "users.create",
     "source": {
