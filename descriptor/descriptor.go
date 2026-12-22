@@ -8,12 +8,13 @@
 // no handler.
 //
 // The node kinds are the ones intelligence publishes for this layer: NodeRoute
-// ("route") and NodeDTO ("DTO") in
-// ../intelligence/docs/adr/0001-public-contract.md. They are referenced by name
-// rather than imported, so this package does not depend on the graph library.
-// Edges are not minted here: the extractor derives the handles, accepts, returns
-// and authorizes edges from the same route descriptor, with the confidence
-// category recorded in docs/adr/0001-public-contract.md §7.
+// ("route"), NodeDTO ("DTO"), NodeHandler ("handler") and NodePermission
+// ("permission") in ../intelligence/docs/adr/0001-public-contract.md. They are
+// referenced by name rather than imported, so this package does not depend on
+// the graph library. FromRoutes emits route and DTO nodes; GraphFromRoutes emits
+// those plus handler and permission nodes and the handles, accepts, returns and
+// authorizes edges, all with the declared confidence category recorded in
+// docs/adr/0001-public-contract.md §7.
 package descriptor
 
 import (
@@ -43,6 +44,12 @@ const (
 	// KindDTO is a request or response DTO referenced by a route. It matches
 	// intelligence's NodeDTO ("DTO").
 	KindDTO Kind = "DTO"
+	// KindHandler is the handler symbol a route registers. It matches
+	// intelligence's NodeHandler ("handler").
+	KindHandler Kind = "handler"
+	// KindPermission is a declared permission a route requires. It matches
+	// intelligence's NodePermission ("permission").
+	KindPermission Kind = "permission"
 )
 
 // Evidence is the confidence category of a descriptor, using the five names
@@ -149,12 +156,7 @@ func FromRoutes(routes []httpx.RouteDescriptor) ([]Descriptor, error) {
 		}
 	}
 
-	slices.SortFunc(descriptors, func(a, b Descriptor) int {
-		if c := strings.Compare(string(a.Kind), string(b.Kind)); c != 0 {
-			return c
-		}
-		return strings.Compare(a.ID, b.ID)
-	})
+	slices.SortFunc(descriptors, compareDescriptors)
 	return descriptors, nil
 }
 
@@ -168,7 +170,7 @@ func (d Descriptor) Validate() error {
 		return fmt.Errorf("descriptor: schema_version: %s is not %s", d.SchemaVersion, SchemaVersion)
 	}
 	switch d.Kind {
-	case KindRoute, KindDTO:
+	case KindRoute, KindDTO, KindHandler, KindPermission:
 	default:
 		return fmt.Errorf("descriptor: kind: unknown node kind %q", d.Kind)
 	}

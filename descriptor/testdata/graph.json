@@ -1,0 +1,162 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "schema_version": 1,
+      "id": "dto:descriptor_test.createUserRequest",
+      "kind": "DTO",
+      "name": "descriptor_test.createUserRequest",
+      "source": {
+        "file": "",
+        "start_line": 0,
+        "start_column": 0,
+        "end_line": 0,
+        "end_column": 0
+      },
+      "evidence": "declared"
+    },
+    {
+      "schema_version": 1,
+      "id": "dto:descriptor_test.healthResponse",
+      "kind": "DTO",
+      "name": "descriptor_test.healthResponse",
+      "source": {
+        "file": "",
+        "start_line": 0,
+        "start_column": 0,
+        "end_line": 0,
+        "end_column": 0
+      },
+      "evidence": "declared"
+    },
+    {
+      "schema_version": 1,
+      "id": "dto:descriptor_test.userResponse",
+      "kind": "DTO",
+      "name": "descriptor_test.userResponse",
+      "source": {
+        "file": "",
+        "start_line": 0,
+        "start_column": 0,
+        "end_line": 0,
+        "end_column": 0
+      },
+      "evidence": "declared"
+    },
+    {
+      "schema_version": 1,
+      "id": "handler:controller.Create",
+      "kind": "handler",
+      "name": "controller.Create",
+      "source": {
+        "file": "",
+        "start_line": 0,
+        "start_column": 0,
+        "end_line": 0,
+        "end_column": 0
+      },
+      "evidence": "declared"
+    },
+    {
+      "schema_version": 1,
+      "id": "handler:controller.Health",
+      "kind": "handler",
+      "name": "controller.Health",
+      "source": {
+        "file": "",
+        "start_line": 0,
+        "start_column": 0,
+        "end_line": 0,
+        "end_column": 0
+      },
+      "evidence": "declared"
+    },
+    {
+      "schema_version": 1,
+      "id": "permission:users.write",
+      "kind": "permission",
+      "name": "users.write",
+      "source": {
+        "file": "",
+        "start_line": 0,
+        "start_column": 0,
+        "end_line": 0,
+        "end_column": 0
+      },
+      "evidence": "declared"
+    },
+    {
+      "schema_version": 1,
+      "id": "route:health.get",
+      "kind": "route",
+      "name": "health.get",
+      "source": {
+        "file": "internal/health/routes.go",
+        "start_line": 8,
+        "start_column": 1,
+        "end_line": 10,
+        "end_column": 2
+      },
+      "evidence": "declared"
+    },
+    {
+      "schema_version": 1,
+      "id": "route:users.create",
+      "kind": "route",
+      "name": "users.create",
+      "source": {
+        "file": "internal/users/routes.go",
+        "start_line": 12,
+        "start_column": 1,
+        "end_line": 18,
+        "end_column": 2
+      },
+      "evidence": "declared"
+    }
+  ],
+  "edges": [
+    {
+      "from": "route:health.get",
+      "kind": "handles",
+      "to": "handler:controller.Health",
+      "confidence": "declared",
+      "evidence": "internal/health/routes.go:8 registers health.get"
+    },
+    {
+      "from": "route:health.get",
+      "kind": "returns",
+      "to": "dto:descriptor_test.healthResponse",
+      "confidence": "declared",
+      "evidence": "internal/health/routes.go:8 registers health.get"
+    },
+    {
+      "from": "route:users.create",
+      "kind": "accepts",
+      "to": "dto:descriptor_test.createUserRequest",
+      "confidence": "declared",
+      "evidence": "internal/users/routes.go:12 registers users.create"
+    },
+    {
+      "from": "route:users.create",
+      "kind": "authorizes",
+      "to": "permission:users.write",
+      "confidence": "declared",
+      "evidence": "internal/users/routes.go:12 registers users.create"
+    },
+    {
+      "from": "route:users.create",
+      "kind": "handles",
+      "to": "handler:controller.Create",
+      "confidence": "declared",
+      "evidence": "internal/users/routes.go:12 registers users.create"
+    },
+    {
+      "from": "route:users.create",
+      "kind": "returns",
+      "to": "dto:descriptor_test.userResponse",
+      "confidence": "declared",
+      "evidence": "internal/users/routes.go:12 registers users.create"
+    }
+  ]
+}
+

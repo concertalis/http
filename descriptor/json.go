@@ -20,36 +20,45 @@ func JSON(descriptors []Descriptor) ([]byte, error) {
 		return nil, fmt.Errorf("descriptor: render: %w", err)
 	}
 	for _, descriptor := range descriptors {
-		if err := descriptor.Validate(); err != nil {
+		if err := writeDescriptorObject(encoder, descriptor); err != nil {
 			return nil, err
-		}
-		if err := encoder.WriteToken(jsontext.BeginObject); err != nil {
-			return nil, fmt.Errorf("descriptor: render: %w", err)
-		}
-		fields := []struct {
-			value any
-			name  string
-		}{
-			{descriptor.SchemaVersion, "schema_version"},
-			{descriptor.ID, "id"},
-			{descriptor.Kind, "kind"},
-			{descriptor.Name, "name"},
-			{descriptor.Source, "source"},
-			{descriptor.Evidence, "evidence"},
-		}
-		for _, field := range fields {
-			if err := writeField(encoder, field.name, field.value); err != nil {
-				return nil, fmt.Errorf("descriptor: render: %w", err)
-			}
-		}
-		if err := encoder.WriteToken(jsontext.EndObject); err != nil {
-			return nil, fmt.Errorf("descriptor: render: %w", err)
 		}
 	}
 	if err := encoder.WriteToken(jsontext.EndArray); err != nil {
 		return nil, fmt.Errorf("descriptor: render: %w", err)
 	}
 	return buffer.Bytes(), nil
+}
+
+// writeDescriptorObject writes one validated descriptor object. The field
+// order is shared by the node array and the graph document.
+func writeDescriptorObject(encoder *jsontext.Encoder, descriptor Descriptor) error {
+	if err := descriptor.Validate(); err != nil {
+		return err
+	}
+	if err := encoder.WriteToken(jsontext.BeginObject); err != nil {
+		return fmt.Errorf("descriptor: render: %w", err)
+	}
+	fields := []struct {
+		value any
+		name  string
+	}{
+		{descriptor.SchemaVersion, "schema_version"},
+		{descriptor.ID, "id"},
+		{descriptor.Kind, "kind"},
+		{descriptor.Name, "name"},
+		{descriptor.Source, "source"},
+		{descriptor.Evidence, "evidence"},
+	}
+	for _, field := range fields {
+		if err := writeField(encoder, field.name, field.value); err != nil {
+			return fmt.Errorf("descriptor: render: %w", err)
+		}
+	}
+	if err := encoder.WriteToken(jsontext.EndObject); err != nil {
+		return fmt.Errorf("descriptor: render: %w", err)
+	}
+	return nil
 }
 
 // writeField writes one object member. The value is marshalled by the standard

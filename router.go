@@ -162,6 +162,18 @@ func (r *Router) Validate() error {
 			errs = append(errs, &RouteError{Method: route.method, Pattern: route.pattern, Problem: "method and pattern are required"})
 		}
 		errs = append(errs, route.middleware.validate(route)...)
+		for _, permission := range route.permissions {
+			switch {
+			case strings.TrimSpace(permission) == "":
+				errs = append(errs, &RouteError{Method: route.method, Pattern: route.pattern, Problem: "permission must not be empty"})
+			case permission != strings.TrimSpace(permission):
+				errs = append(errs, &RouteError{
+					Method:  route.method,
+					Pattern: route.pattern,
+					Problem: fmt.Sprintf("permission %q must not have surrounding whitespace", permission),
+				})
+			}
+		}
 	}
 	errs = append(errs, r.global.validate(nil)...)
 	return errors.Join(errs...)
@@ -302,7 +314,8 @@ func (r *Route) Status(code int) *Route {
 }
 
 // RequirePermission records an authorization requirement. It does not enforce
-// one; the security layer does.
+// one; the security layer does. An empty permission or one with surrounding
+// whitespace is reported by Validate.
 func (r *Route) RequirePermission(permission string) *Route {
 	r.permissions = append(r.permissions, permission)
 	return r
