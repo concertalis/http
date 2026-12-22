@@ -705,6 +705,13 @@ gap as a 501 rather than claiming it.
   bodies over 1 MiB must set `MaxBodyBytes`. Build applications with Go 1.27.5
   or later because of GO-2026-7038.
 
+- **2026-12-22 — compatibility before v1.0.0.** §8 reserves a removal, a
+  signature change or a changed meaning for a major version. That holds from
+  v1.0.0 on. Until then a minor version may make such a change, and the changelog
+  and an ADR record it. v0.2.0 is the first: it removes `descriptor.Namespace`,
+  changes the type of `descriptor.Descriptor.ID` and limits request bodies by
+  default.
+
 ## Specification examples
 
 The specification §4 route expression compiles against this sketch. The test
