@@ -22,6 +22,62 @@ type bindRequestDTO struct {
 	Age   int      `json:"age"`
 }
 
+func TestFieldOfMapsPresenceToValidatorField(t *testing.T) {
+	t.Parallel()
+
+	bindings := Bindings{fields: map[string]Presence{
+		"absent":  PresenceAbsent,
+		"null":    PresenceNull,
+		"present": PresencePresent,
+		"zero":    PresencePresent,
+	}}
+	if got := FieldOf(bindings, "absent", "ignored"); got != validator.Absent[string]() {
+		t.Errorf("absent field: got %+v, want absent", got)
+	}
+	if got := FieldOf(bindings, "missing", "ignored"); got != validator.Absent[string]() {
+		t.Errorf("missing field: got %+v, want absent", got)
+	}
+	if got := FieldOf(bindings, "null", "ignored"); got != validator.Null[string]() {
+		t.Errorf("null field: got %+v, want null", got)
+	}
+	if got := FieldOf(bindings, "present", "Ada"); got != validator.Present("Ada") {
+		t.Errorf("present field: got %+v, want present Ada", got)
+	}
+	if got := FieldOf(bindings, "zero", ""); got != validator.Present("") || got.IsAbsent() {
+		t.Errorf("present zero field: got %+v, want present empty value", got)
+	}
+}
+
+func TestFieldOfWorksInRouteValidation(t *testing.T) {
+	t.Parallel()
+
+	router := NewRouter(Config{})
+	router.Post[presenceRequest, presenceResponse]("/presence", func(_ context.Context, in presenceRequest) (presenceResponse, error) {
+		return presenceResponse(in), nil
+	}).Name("presence").ValidateWith(func(in presenceRequest, bindings Bindings) validator.Violations {
+		return validator.Required[string]("name").Check(FieldOf(bindings, "name", in.Name))
+	})
+	if err := router.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	for _, test := range []struct {
+		name   string
+		body   string
+		status int
+	}{
+		{name: "absent", body: `{}`, status: http.StatusUnprocessableEntity},
+		{name: "null", body: `{"name":null}`, status: http.StatusUnprocessableEntity},
+		{name: "present zero", body: `{"name":""}`, status: http.StatusOK},
+		{name: "present value", body: `{"name":"Ada"}`, status: http.StatusOK},
+	} {
+		rec := serve(t, router, http.MethodPost, "/presence", test.body)
+		if rec.Code != test.status {
+			t.Errorf("%s: got status %d, want %d (body %s)", test.name, rec.Code, test.status, rec.Body.String())
+		}
+	}
+}
+
 type presenceRequest struct {
 	Name string `json:"name"`
 }

@@ -1,6 +1,8 @@
 package httpx
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,19 +18,79 @@ type Response interface {
 	WriteTo(w http.ResponseWriter) error
 }
 
+// responseError is what OnError receives when a handler returns an explicit
+// Response with a 5xx status. If the response is itself an error, such as a
+// *Problem, that error is used; otherwise a status error names the status.
+func responseError(out any, status int) error {
+	if err, ok := out.(error); ok {
+		return err
+	}
+	return fmt.Errorf("httpx: response status %d", status)
+}
+
 // writeOutput writes a typed handler result: an explicit Response is written
-// as-is, any other value is JSON-encoded with the route's success status.
-func writeOutput[Out any](w http.ResponseWriter, out Out, status int) {
+// as-is, any other value is JSON-encoded with the route's success status. A
+// value JSON cannot encode is reported to OnError and becomes the normal 500
+// before any status is sent; a Response.WriteTo failure is reported too, and
+// only becomes a 500 when the Response had not started writing.
+func (r *Router) writeOutput[Out any](ctx context.Context, w http.ResponseWriter, route *Route, out Out, status int) {
 	if response, ok := any(out).(Response); ok {
-		_ = response.WriteTo(w)
+		tracker := &responseTracker{ResponseWriter: w}
+		if err := response.WriteTo(tracker); err != nil {
+			r.reportError(ctx, route, err)
+			if !tracker.wroteHeader {
+				writeInternalError(w)
+			}
+			return
+		}
+		if response.StatusCode() >= 500 {
+			r.reportError(ctx, route, responseError(any(out), response.StatusCode()))
+		}
 		return
 	}
 	if status == 0 {
 		status = http.StatusOK
 	}
+	var buffer bytes.Buffer
+	if err := json.NewEncoder(&buffer).Encode(out); err != nil {
+		r.writeError(ctx, route, w, err)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(out)
+	if _, err := w.Write(buffer.Bytes()); err != nil {
+		r.reportError(ctx, route, err)
+	}
+}
+
+// responseTracker records whether a Response wrote its status or body, so a
+// later write failure is reported without sending a second response.
+type responseTracker struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (t *responseTracker) WriteHeader(status int) {
+	t.wroteHeader = true
+	t.ResponseWriter.WriteHeader(status)
+}
+
+func (t *responseTracker) Write(p []byte) (int, error) {
+	t.wroteHeader = true
+	return t.ResponseWriter.Write(p)
+}
+
+// Flush forwards to the underlying writer when it supports flushing, so SSE
+// keeps working through the tracker.
+func (t *responseTracker) Flush() {
+	if flusher, ok := t.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+// Unwrap exposes the underlying writer to http.ResponseController.
+func (t *responseTracker) Unwrap() http.ResponseWriter {
+	return t.ResponseWriter
 }
 
 // JSONResponse writes an arbitrary value as application/json.
@@ -61,12 +123,17 @@ func (r *JSONResponse) Header() http.Header {
 
 // WriteTo writes the response.
 func (r *JSONResponse) WriteTo(w http.ResponseWriter) error {
+	var buffer bytes.Buffer
+	if err := json.NewEncoder(&buffer).Encode(r.Body); err != nil {
+		return err
+	}
 	copyHeaders(w.Header(), r.Header())
 	if w.Header().Get("Content-Type") == "" {
 		w.Header().Set("Content-Type", "application/json")
 	}
 	w.WriteHeader(r.StatusCode())
-	return json.NewEncoder(w).Encode(r.Body)
+	_, err := w.Write(buffer.Bytes())
+	return err
 }
 
 // HTMLResponse writes rendered HTML bytes. Rendering belongs to the caller.

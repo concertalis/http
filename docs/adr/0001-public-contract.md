@@ -743,6 +743,31 @@ gap as a 501 rather than claiming it.
   `handles` edge must also write its `authorizes` edges. `intelligence` relies
   on this when it treats a route with a `handles` edge and no `authorizes` edge
   as a declared security violation.
+- **2026-12-24 — error reporting, response encoding and binding helpers (Status: Proposed).**
+  Added `Config.OnError func(ctx context.Context, route RouteInfo, err error)`
+  and `RouteInfo{Name, Method, Pattern string}`. `OnError` receives the error
+  behind every typed-route response with status 500 or higher (a 5xx
+  `*Problem`, a wrapped handler error, the nil-handler error, a JSON encoding
+  failure and a failed response write) and never runs for a 4xx. The error is
+  passed exactly as the handler returned it, so `errors.Is` and
+  `errors.AsType` work. It may be called by many requests at once, and
+  `RouteInfo` omits the request path because that can contain personal data.
+  An explicit `Response` returned as a success value with a 5xx status also
+  reaches `OnError`, with the response itself when it is an error and a status
+  error otherwise.
+  `Problem.WithCause(err)` attaches a cause reachable through
+  `Problem.Unwrap`; the cause is never rendered by JSON, `Error()`, a header or
+  `fmt` (including `%+v` and `%#v`). Success outputs and `JSONResponse` encode
+  before the status is sent, so an encoding failure becomes the normal 500 and
+  reaches `OnError`. A failed `Response.WriteTo` is reported to `OnError` and
+  becomes a 500 only when nothing has been written yet; a failure after the
+  status started, such as a client disconnect, reports the error without a
+  second response. `FieldOf[T](bindings, name, value)` maps `Presence` to a
+  `validator.Field[T]`. Non-struct typed inputs (maps, slices including slices
+  of structs, and `json.RawMessage`) are described with `SourceBody` and
+  `application/json`, matching what binding decodes; `struct{}` still has no
+  sources and no content type. The module now requires `validator v0.2.0`.
+  This amendment is **Proposed** until Andy accepts it.
 
 ## Specification examples
 

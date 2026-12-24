@@ -3,6 +3,7 @@ package descriptor_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -87,6 +88,42 @@ func TestDTOMarkersShareOneNode(t *testing.T) {
 			first = rendered
 		} else if !bytes.Equal(first, rendered) {
 			t.Errorf("registration order changed the descriptor bytes\nfirst: %s\nagain: %s", first, rendered)
+		}
+	}
+}
+
+func TestGraphAcceptsNonStructJSONInputs(t *testing.T) {
+	t.Parallel()
+
+	router := httpx.NewRouter(httpx.Config{})
+	router.Post[map[string]string, healthResponse]("/bulk", func(context.Context, map[string]string) (healthResponse, error) {
+		return healthResponse{Status: "ok"}, nil
+	}).Name("bulk.create").HandlerSymbol("controller.Bulk")
+	router.Post[json.RawMessage, healthResponse]("/raw", func(context.Context, json.RawMessage) (healthResponse, error) {
+		return healthResponse{Status: "ok"}, nil
+	}).Name("raw.create").HandlerSymbol("controller.Raw")
+	graph, err := descriptor.GraphFromRoutes(router.Descriptors())
+	if err != nil {
+		t.Fatalf("GraphFromRoutes: %v", err)
+	}
+	edges := map[string]bool{}
+	for _, edge := range graph.Edges {
+		if err := edge.Validate(); err != nil {
+			t.Errorf("edge %+v: %v", edge, err)
+		}
+		edges[edge.From+" "+string(edge.Kind)+" "+edge.To] = true
+	}
+	for _, want := range []string{
+		"route:bulk.create accepts dto:map[string]string",
+		"route:raw.create accepts dto:jsontext.Value",
+	} {
+		if !edges[want] {
+			t.Errorf("missing edge %q", want)
+		}
+	}
+	for _, node := range graph.Nodes {
+		if err := node.Validate(); err != nil {
+			t.Errorf("node %s: %v", node.ID, err)
 		}
 	}
 }

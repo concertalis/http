@@ -57,6 +57,37 @@ func main() {
 Runnable versions of every primary entry point live in
 [`example_test.go`](example_test.go) and run as part of `go test`.
 
+## Error reporting
+
+`Config.OnError` receives the error behind every typed-route response with
+status 500 or higher, and never runs for a 4xx. It may be called concurrently
+by many requests, so keep it safe for concurrent use. The error arrives exactly
+as the handler returned it, so `errors.Is` and `errors.AsType` work; `RouteInfo`
+carries the route name, method and pattern and deliberately omits the request
+path. An explicit `Response` returned as a success value with a 5xx status also
+reaches `OnError`.
+
+```go
+router := httpx.NewRouter(httpx.Config{
+	OnError: func(ctx context.Context, route httpx.RouteInfo, err error) {
+		slog.ErrorContext(ctx, "request failed",
+			"route", route.Name,
+			"method", route.Method,
+			"pattern", route.Pattern,
+			"error", err)
+	},
+})
+```
+
+`Problem.WithCause` attaches an underlying error that stays reachable through
+`errors.Is`, `errors.AsType` and `Problem.Unwrap`, but never reaches the client:
+the JSON body, `Error()`, headers and `fmt` formatting omit it. A success value
+or `JSONResponse` that JSON cannot encode is encoded before the status is sent,
+so it becomes the normal 500 and reaches `OnError` instead of a success with a
+broken body. A failed response write is reported to `OnError`; once the status
+has started, such as when the client disconnects, it does not produce a second
+response.
+
 ## What v0.3.0 does
 
 - **Typed routes.** `Get`, `Post`, `Put`, `Patch`, `Delete` carry their input and
@@ -66,12 +97,17 @@ Runnable versions of every primary entry point live in
 - **Binding.** Path, query, header and JSON body fields are decoded from struct
   tags, with unknown fields and trailing data rejected. `Bindings` records
   whether each field was absent, null or present, so `validator` sees the same
-  three facts the request carried.
+  three facts the request carried. `FieldOf(bindings, name, value)` turns that
+  presence and decoded value into a `validator.Field` without a `switch` at the
+  call site.
 - **Responses.** A typed output is JSON-encoded, or an explicit `JSON`, `HTML`,
   `Redirect`, `Stream`, `SSE` or `NoContent` value controls the wire response.
+  JSON is encoded before the status is sent, so an unencodable value becomes a
+  500 rather than a success with a partial body.
 - **Problems.** `Problem` is an RFC 9457 body and a Go error. Failures are
   `application/problem+json` with stable codes and never carry a stack trace or
-  the original error text.
+  the original error text. `WithCause` keeps the cause for logging through
+  `OnError` and `Unwrap` without exposing it in the response.
 - **Middleware.** Named specs in execution order, plus the configured deadline,
   trusted-proxy and CORS middleware.
 - **Descriptors.** `Router.Descriptors` describes every route, including the
@@ -80,7 +116,9 @@ Runnable versions of every primary entry point live in
   intelligence nodes and `GraphFromRoutes` adds `handler` and `permission`
   nodes with `handles`, `accepts`, `returns` and `authorizes` edges, all
   `declared`. Handler, permission and DTO nodes have an empty source; the route
-  keeps its registration span.
+  keeps its registration span. Non-struct typed inputs such as maps, slices and
+  `json.RawMessage` are described with the body source and
+  `application/json`; `struct{}` still has no sources.
 
 ### Known limitations
 

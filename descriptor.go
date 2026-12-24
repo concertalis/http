@@ -132,11 +132,13 @@ func requestSources(t reflect.Type) []Source {
 	if t == nil {
 		return nil
 	}
-	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice {
+	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
 	if t.Kind() != reflect.Struct {
-		return nil
+		// Every non-struct input, including maps, slices and json.RawMessage,
+		// is decoded from the JSON request body by bindNonStruct.
+		return []Source{SourceBody}
 	}
 
 	uploadType := reflect.TypeFor[Upload]()

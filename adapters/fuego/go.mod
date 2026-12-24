@@ -8,7 +8,7 @@ require (
 )
 
 require (
-	github.com/concertalis/validator v0.1.1 // indirect
+	github.com/concertalis/validator v0.2.0 // indirect
 	github.com/gabriel-vasile/mimetype v1.4.15 // indirect
 	github.com/getkin/kin-openapi v0.149.0 // indirect
 	github.com/go-openapi/jsonpointer v1.0.1 // indirect

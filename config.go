@@ -1,6 +1,7 @@
 package httpx
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -56,11 +57,28 @@ func (e *ConfigError) Unwrap() error {
 // TrustedProxies entry must be a CIDR prefix; an entry that does not parse is a
 // ConfigError in Validate.
 type Config struct {
+	// OnError receives the error behind every response with status 500 or
+	// higher from a typed route, including a 5xx *Problem, a wrapped error, a
+	// failed JSON encoding and a failed response write. It does not run for
+	// 4xx responses. It may be called by many requests at once. The error is
+	// passed exactly as the handler returned it, so errors.Is and
+	// errors.AsType work; RouteInfo names the route without the request path.
+	// Without OnError nothing changes.
+	OnError        func(ctx context.Context, route RouteInfo, err error)
 	TrustedProxies []string
 	CORS           CORSPolicy
 	MaxBodyBytes   int64
 	MaxUploadBytes int64
 	RequestTimeout time.Duration
+}
+
+// RouteInfo identifies the route a response came from. It carries the route's
+// name, method and pattern and deliberately omits the request path, which can
+// contain personal data.
+type RouteInfo struct {
+	Name    string
+	Method  string
+	Pattern string
 }
 
 // CORSPolicy is the explicit cross-origin policy. An empty AllowedOrigins
@@ -80,5 +98,6 @@ func (c Config) clone() Config {
 	c.CORS.AllowedOrigins = slices.Clone(c.CORS.AllowedOrigins)
 	c.CORS.AllowedMethods = slices.Clone(c.CORS.AllowedMethods)
 	c.CORS.AllowedHeaders = slices.Clone(c.CORS.AllowedHeaders)
+	// OnError is a function value copied with the struct.
 	return c
 }

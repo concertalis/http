@@ -102,14 +102,7 @@ func ExampleRoute_ValidateWith() {
 	router.Post[createUserRequest, userResponse]("/users", func(_ context.Context, in createUserRequest) (userResponse, error) {
 		return userResponse{Name: in.Name}, nil
 	}).ValidateWith(func(in createUserRequest, bindings httpx.Bindings) validator.Violations {
-		field := validator.Present(in.Name)
-		switch bindings.Presence("name") {
-		case httpx.PresenceAbsent:
-			field = validator.Absent[string]()
-		case httpx.PresenceNull:
-			field = validator.Null[string]()
-		}
-		return validator.Required[string]("name").Check(field)
+		return validator.Required[string]("name").Check(httpx.FieldOf(bindings, "name", in.Name))
 	})
 
 	missing := serve(router, http.MethodPost, "/users", `{}`)

@@ -60,6 +60,20 @@ func (b Bindings) Presence(field string) Presence {
 	return PresenceAbsent
 }
 
+// FieldOf converts a binding's presence and decoded value into the
+// validator.Field validator constraints take: absent stays absent, null stays
+// null, and a present value including the Go zero value is present.
+func FieldOf[T any](b Bindings, name string, value T) validator.Field[T] {
+	switch b.Presence(name) {
+	case PresenceAbsent:
+		return validator.Absent[T]()
+	case PresenceNull:
+		return validator.Null[T]()
+	default:
+		return validator.Present(value)
+	}
+}
+
 // routeValidation is the type-erased validation step a route holds. It keeps
 // validator types out of the Router and Route declarations.
 type routeValidation func(value any, bindings Bindings) validator.Violations

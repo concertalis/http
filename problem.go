@@ -1,8 +1,8 @@
 package httpx
 
 import (
+	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 )
@@ -20,6 +20,7 @@ type FieldProblem struct {
 // Problem is an RFC 9457 problem detail and a Go error. It never carries a
 // stack trace or an internal error string.
 type Problem struct {
+	cause    error
 	Type     string         `json:"type,omitempty"`
 	Title    string         `json:"title"`
 	Detail   string         `json:"detail,omitempty"`
@@ -39,6 +40,37 @@ func NewProblem(status int, code, title string) *Problem {
 // payload or a field value.
 func (p *Problem) Error() string {
 	return fmt.Sprintf("%s: %s", p.Code, p.Title)
+}
+
+// WithCause attaches the error behind a problem for logging through OnError.
+// The cause is never written into the JSON, Error() or a header; it is reachable
+// only through Unwrap, and formatting a Problem omits it.
+func (p *Problem) WithCause(err error) *Problem {
+	p.cause = err
+	return p
+}
+
+// Unwrap returns the cause attached with WithCause, so errors.Is and
+// errors.AsType see it.
+func (p *Problem) Unwrap() error {
+	return p.cause
+}
+
+// problemFormat is Problem without its methods, used to format a copy whose
+// cause is cleared so fmt never renders the cause.
+type problemFormat Problem
+
+// Format renders a Problem without its cause. It keeps %v and %s as the code
+// and title and prints the public fields for %+v and %#v, so fmt never exposes
+// the unexported cause field.
+func (p Problem) Format(s fmt.State, verb rune) {
+	if verb == 's' || verb == 'q' || (verb == 'v' && !s.Flag('#') && !s.Flag('+')) {
+		_, _ = fmt.Fprintf(s, fmt.FormatString(s, verb), p.Error())
+		return
+	}
+	safe := problemFormat(p)
+	safe.cause = nil
+	_, _ = fmt.Fprintf(s, fmt.FormatString(s, verb), safe)
 }
 
 // WithDetail sets developer-authored detail.
@@ -69,20 +101,14 @@ func (p *Problem) Header() http.Header {
 
 // WriteTo writes application/problem+json.
 func (p *Problem) WriteTo(w http.ResponseWriter) error {
+	var buffer bytes.Buffer
+	if err := json.NewEncoder(&buffer).Encode(p); err != nil {
+		return err
+	}
 	copyHeaders(w.Header(), p.Header())
 	w.WriteHeader(p.StatusCode())
-	return json.NewEncoder(w).Encode(p)
-}
-
-// writeError renders a handler error as a problem response. A *Problem is
-// written unchanged; everything else becomes a fixed internal error, so the
-// original error is never written into the body.
-func writeError(w http.ResponseWriter, err error) {
-	if problem, ok := errors.AsType[*Problem](err); ok {
-		_ = problem.WriteTo(w)
-		return
-	}
-	writeInternalError(w)
+	_, err := w.Write(buffer.Bytes())
+	return err
 }
 
 // writeInternalError writes the fixed 500 problem. It deliberately ignores the

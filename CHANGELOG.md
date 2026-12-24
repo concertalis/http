@@ -6,6 +6,33 @@ to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `Config.OnError` and `RouteInfo`: `OnError` receives the error behind every
+  typed-route response with status 500 or higher, including a 5xx `*Problem`, a
+  wrapped handler error, the nil-handler error, a failed JSON encoding and a
+  failed response write, and never runs for a 4xx. The error is passed exactly
+  as the handler returned it so `errors.Is` and `errors.AsType` work; it may be
+  called by many requests at once, and `RouteInfo` omits the request path. An
+  explicit `Response` with a 5xx status also reaches `OnError`.
+- `Problem.WithCause` and `Problem.Unwrap`: the cause is reachable by
+  `errors.Is` and `errors.AsType` but never appears in JSON, `Error()`, a header
+  or `fmt` formatting.
+- `FieldOf[T](bindings, name, value)` maps `Bindings.Presence` to a
+  `validator.Field[T]`.
+
+### Changed
+
+- Success JSON outputs and `JSONResponse` now encode before sending the status,
+  so a value JSON cannot encode becomes the normal 500 and reaches `OnError`
+  instead of a success with a broken body. A failed `Response.WriteTo` is
+  reported to `OnError`; after the response has started it does not write a
+  second response.
+- Non-struct typed inputs (maps, slices including slices of structs, and
+  `json.RawMessage`) are now described with `SourceBody` and `application/json`
+  to match how binding decodes them. `struct{}` still has no sources.
+- The module requires `validator` v0.2.0.
+
 ## [0.3.0] - 2026-12-22
 
 ### Added

@@ -1,7 +1,7 @@
 # Security policy
 
-Concertalis is in its design phase and has no released versions yet.
+The newest minor version of each Concertalis module receives security fixes.
+Older minor versions are not supported.
 
 Please report suspected vulnerabilities privately to the maintainers through
-GitHub private vulnerability reporting once the repository is public. Do not
-open a public issue. Supported versions will be listed here with the first release.
+GitHub private vulnerability reporting. Do not open a public issue.

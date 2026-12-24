@@ -17,6 +17,67 @@ type createUserRequest struct {
 	Name string `json:"name"`
 }
 
+func TestDescriptorNonStructInputsUseJSONBody(t *testing.T) {
+	t.Parallel()
+
+	router := NewRouter(Config{})
+	router.Post[map[string]string, emptyResponse]("/map", func(context.Context, map[string]string) (emptyResponse, error) {
+		return emptyResponse{}, nil
+	}).Name("map.input")
+	router.Post[[]string, emptyResponse]("/slice", func(context.Context, []string) (emptyResponse, error) {
+		return emptyResponse{}, nil
+	}).Name("slice.input")
+	router.Post[json.RawMessage, emptyResponse]("/raw", func(context.Context, json.RawMessage) (emptyResponse, error) {
+		return emptyResponse{}, nil
+	}).Name("raw.input")
+	router.Post[[]descriptorItem, emptyResponse]("/items", func(_ context.Context, in []descriptorItem) (emptyResponse, error) {
+		if len(in) != 1 || in[0].Name != "Ada" || in[0].Page != 2 {
+			t.Errorf("slice of structs bound: got %+v", in)
+		}
+		return emptyResponse{}, nil
+	}).Name("items.input")
+	router.Post[struct{}, emptyResponse]("/empty", func(context.Context, struct{}) (emptyResponse, error) {
+		return emptyResponse{}, nil
+	}).Name("empty.input")
+
+	if err := router.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	descriptors := map[string]RouteDescriptor{}
+	for _, descriptor := range router.Descriptors() {
+		descriptors[descriptor.Name] = descriptor
+	}
+	for _, name := range []string{"map.input", "slice.input", "raw.input", "items.input"} {
+		descriptor := descriptors[name]
+		if !slices.Equal(descriptor.Request.Sources, []Source{SourceBody}) {
+			t.Errorf("%s sources: got %v, want [body]", name, descriptor.Request.Sources)
+		}
+		if !slices.Equal(descriptor.Request.ContentTypes, []string{"application/json"}) {
+			t.Errorf("%s content types: got %v, want [application/json]", name, descriptor.Request.ContentTypes)
+		}
+	}
+	empty := descriptors["empty.input"]
+	if len(empty.Request.Sources) != 0 {
+		t.Errorf("struct{} sources: got %v, want none", empty.Request.Sources)
+	}
+	if len(empty.Request.ContentTypes) != 0 {
+		t.Errorf("struct{} content types: got %v, want none", empty.Request.ContentTypes)
+	}
+
+	rec := serve(t, router, http.MethodPost, "/items", `[{"name":"Ada","page":2}]`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("slice of structs status: got %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	rec = serve(t, router, http.MethodPost, "/map", `{"a":"b"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("map input status: got %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	rec = serve(t, router, http.MethodPost, "/raw", `{"a":1}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("raw input status: got %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+}
+
 type userResponse struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
@@ -25,6 +86,11 @@ type userResponse struct {
 type emptyRequest struct{}
 
 type emptyResponse struct{}
+
+type descriptorItem struct {
+	Name string `json:"name"`
+	Page int    `json:"page" query:"page"`
+}
 
 type userController struct{}
 

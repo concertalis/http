@@ -231,27 +231,64 @@ func (r *Router) register(route *Route) {
 }
 
 func serveTyped[In, Out any](route *Route, h Handler[In, Out], w http.ResponseWriter, req *http.Request) {
+	ctx := req.Context()
 	if h == nil {
+		route.router.reportError(ctx, route, errNilHandler)
 		writeInternalError(w)
 		return
 	}
 	in, bindings, err := bindRequest[In](route, w, req)
 	if err != nil {
-		writeError(w, err)
+		route.router.writeError(ctx, route, w, err)
 		return
 	}
 	if route.validate != nil {
 		if violations := route.validate(in, bindings); len(violations) > 0 {
-			writeError(w, validationProblem(violations))
+			route.router.writeError(ctx, route, w, validationProblem(violations))
 			return
 		}
 	}
-	out, err := h(req.Context(), in)
+	out, err := h(ctx, in)
 	if err != nil {
-		writeError(w, err)
+		route.router.writeError(ctx, route, w, err)
 		return
 	}
-	writeOutput(w, out, route.status)
+	route.router.writeOutput(ctx, w, route, out, route.status)
+}
+
+// errNilHandler is the error reported to OnError when a typed route has no
+// handler.
+var errNilHandler = errors.New("httpx: nil handler")
+
+// reportError hands err to the configured OnError callback under the route's
+// name, method and pattern, never the request path. OnError may run on many
+// requests at once.
+func (r *Router) reportError(ctx context.Context, route *Route, err error) {
+	if r.cfg.OnError == nil || err == nil {
+		return
+	}
+	info := RouteInfo{}
+	if route != nil {
+		info = RouteInfo{Name: route.name, Method: route.method, Pattern: route.pattern}
+	}
+	r.cfg.OnError(ctx, info, err)
+}
+
+// writeError renders a handler error as a problem response and reports 5xx
+// errors to OnError with the original error, including a wrapped *Problem.
+func (r *Router) writeError(ctx context.Context, route *Route, w http.ResponseWriter, err error) {
+	if problem, ok := errors.AsType[*Problem](err); ok {
+		status := problem.StatusCode()
+		if status >= 500 {
+			r.reportError(ctx, route, err)
+		}
+		if writeErr := problem.WriteTo(w); writeErr != nil && status < 500 {
+			r.reportError(ctx, route, writeErr)
+		}
+		return
+	}
+	r.reportError(ctx, route, err)
+	writeInternalError(w)
 }
 
 // Route is a registered route and its mutable descriptor fields. Builder
