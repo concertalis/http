@@ -8,9 +8,9 @@ descriptors for the Concertalis ecosystem.
 The package clause is `httpx`, not `http`, so a consumer imports it beside
 `net/http` without an alias (see [ADR 0001](docs/adr/0001-public-contract.md)).
 
-> **Status: v0.3.0.** The public surface is fixed by
+> **Status: v0.4.0.** The public surface is fixed by
 > [the public contract ADR](docs/adr/0001-public-contract.md) and holds for the
-> 0.3 series. Until v1.0.0, a minor version may remove or rename an identifier or
+> 0.4 series. Until v1.0.0, a minor version may remove or rename an identifier or
 > change what an existing field means; the changelog and an ADR record each such
 > change. From v1.0.0 on, that needs a major version. The routing stack stays on
 > native `net/http` for the reasons recorded in
@@ -115,7 +115,7 @@ broken body. Responses for 1xx, 204 and 304 send no body. A custom `Response`
 keeps `http.Hijacker` and `io.ReaderFrom`, and a `Flush` counts as the response
 starting, so a later error never writes a second response.
 
-## What v0.3.0 does
+## What v0.4.0 does
 
 - **Typed routes.** `Get`, `Post`, `Put`, `Patch`, `Delete` carry their input and
   output DTOs as type arguments; `Handle` is the raw escape hatch. Patterns use
@@ -172,7 +172,7 @@ object.
 
 ### Known limitations
 
-Multipart binding is described but not decoded in 0.3.0: a request to a route
+Multipart binding is described but not decoded in 0.4.0: a request to a route
 that declares `Upload` answers 501 `NOT_IMPLEMENTED`. `RequirePermission`
 records a requirement for inspection and enforces nothing; `security` enforces
 it. An empty permission or one with surrounding whitespace is a registration
