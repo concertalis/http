@@ -10,14 +10,19 @@ to [Semantic Versioning](https://semver.org/).
 
 - `Config.OnError` and `RouteInfo`: `OnError` receives the error behind every
   typed-route response with status 500 or higher, including a 5xx `*Problem`, a
-  wrapped handler error, the nil-handler error, a failed JSON encoding and a
-  failed response write, and never runs for a 4xx. The error is passed exactly
-  as the handler returned it so `errors.Is` and `errors.AsType` work; it may be
-  called by many requests at once, and `RouteInfo` omits the request path. An
-  explicit `Response` with a 5xx status also reaches `OnError`.
+  wrapped handler error, the nil-handler error and a failed JSON encoding. It is
+  passed exactly as the handler returned it so `errors.Is` and `errors.AsType`
+  work; it may be called by many requests at once, and `RouteInfo` omits the
+  request path. An explicit `Response` with a 5xx status also reaches `OnError`.
+- `ErrResponseInterrupted`: a write failure after the response started is
+  reported to `OnError` wrapped in this error, with the original write error
+  and any 5xx problem reachable through `errors.Is` and `errors.AsType`. This
+  also applies to 4xx and success responses; a failure before the response
+  started becomes the normal 500.
 - `Problem.WithCause` and `Problem.Unwrap`: the cause is reachable by
   `errors.Is` and `errors.AsType` but never appears in JSON, `Error()`, a header
-  or `fmt` formatting.
+  or `fmt` formatting. `%+v` renders only the code and title, and `%#v` hides
+  the cause.
 - `FieldOf[T](bindings, name, value)` maps `Bindings.Presence` to a
   `validator.Field[T]`.
 
@@ -26,8 +31,16 @@ to [Semantic Versioning](https://semver.org/).
 - Success JSON outputs and `JSONResponse` now encode before sending the status,
   so a value JSON cannot encode becomes the normal 500 and reaches `OnError`
   instead of a success with a broken body. A failed `Response.WriteTo` is
-  reported to `OnError`; after the response has started it does not write a
-  second response.
+  reported to `OnError`; after the response has started it is wrapped in
+  `ErrResponseInterrupted` and does not write a second response.
+- Responses for 1xx, 204 and 304 send no body, so a successful 204 or 304 is
+  no longer reported to `OnError` as a body-not-allowed write error.
+- `Problem` `%+v` shows only the code and title again, so `slog` does not log
+  `Detail` or field problems.
+- The response tracker passed to a custom `Response` forwards
+  `http.Hijacker` and `io.ReaderFrom`; a successful hijack, read-from or flush
+  counts as the response starting, so a later error cannot add a second
+  response or turn a hijacked connection into a 500.
 - Non-struct typed inputs (maps, slices including slices of structs, and
   `json.RawMessage`) are now described with `SourceBody` and `application/json`
   to match how binding decodes them. `struct{}` still has no sources.

@@ -768,6 +768,25 @@ gap as a 501 rather than claiming it.
   `application/json`, matching what binding decodes; `struct{}` still has no
   sources and no content type. The module now requires `validator v0.2.0`.
   This amendment is **Proposed** until Andy accepts it.
+- **2026-12-24 — error-reporting repairs (Status: Proposed).** Corrects the
+  previous 2026-12-24 amendment. `Config.OnError` still receives the errors
+  behind 5xx responses, and also receives failed response writes. A failure
+  before the response started becomes the normal 500; a failure after it
+  started is reported wrapped in the exported `ErrResponseInterrupted`,
+  including for a 4xx or success response, with the original write error and
+  any 5xx problem still reachable through `errors.Is` and `errors.AsType`. This
+  replaces the sentence saying `OnError` never runs for a 4xx. Responses for
+  1xx, 204 and 304 (typed outputs, `JSONResponse`, `HTMLResponse`,
+  `StreamResponse` and `Problem`) write no body, so a successful 204 or 304 is
+  not reported as an error. `Problem` formats `%v`, `%s`, `%q` and `%+v` as its
+  code and title only, so `slog` does not log `Detail` or field problems;
+  `%#v` uses a copy without the cause, and a `Problem` value never renders the
+  cause either. The response tracker passed to a custom `Response` forwards
+  `http.Hijacker` and `io.ReaderFrom`; a successful hijack, read-from or flush
+  counts as the response starting, so a later failure cannot write a second
+  response or turn a hijacked connection into a 500. The README example logs
+  the cause separately through `Problem.Unwrap`. This amendment is **Proposed**
+  until Andy accepts it.
 
 ## Specification examples
 

@@ -1,14 +1,23 @@
 package httpx
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 )
+
+// ErrResponseInterrupted is wrapped by every error reported to OnError for a
+// write failure after the response had already started. The original error,
+// and any 5xx problem the handler meant to report, stay reachable through
+// errors.Is and errors.AsType.
+var ErrResponseInterrupted = errors.New("httpx: response interrupted")
 
 // Response is an explicit response value that controls status, headers and
 // body. A typed handler returns one as its output value.
@@ -28,19 +37,43 @@ func responseError(out any, status int) error {
 	return fmt.Errorf("httpx: response status %d", status)
 }
 
+// interruptedError wraps a write failure that happened after the response
+// started, preserving the original error and any 5xx response error.
+func interruptedError(original, writeErr error) error {
+	if original != nil {
+		return fmt.Errorf("%w: %w: %w", ErrResponseInterrupted, original, writeErr)
+	}
+	return fmt.Errorf("%w: %w", ErrResponseInterrupted, writeErr)
+}
+
+// statusAllowsBody reports whether an HTTP status can carry a response body.
+// Informational responses, 204 No Content and 304 Not Modified cannot.
+func statusAllowsBody(status int) bool {
+	return status >= 200 && status != http.StatusNoContent && status != http.StatusNotModified
+}
+
 // writeOutput writes a typed handler result: an explicit Response is written
 // as-is, any other value is JSON-encoded with the route's success status. A
 // value JSON cannot encode is reported to OnError and becomes the normal 500
 // before any status is sent; a Response.WriteTo failure is reported too, and
-// only becomes a 500 when the Response had not started writing.
+// only becomes a 500 when the Response had not started writing. A failure
+// after the response started is reported wrapped in ErrResponseInterrupted.
 func (r *Router) writeOutput[Out any](ctx context.Context, w http.ResponseWriter, route *Route, out Out, status int) {
 	if response, ok := any(out).(Response); ok {
 		tracker := &responseTracker{ResponseWriter: w}
 		if err := response.WriteTo(tracker); err != nil {
-			r.reportError(ctx, route, err)
-			if !tracker.wroteHeader {
-				writeInternalError(w)
+			if tracker.wroteHeader {
+				var original error
+				if response.StatusCode() >= 500 {
+					original = responseError(any(out), response.StatusCode())
+				} else if responseErr, ok := any(out).(error); ok {
+					original = responseErr
+				}
+				r.reportError(ctx, route, interruptedError(original, err))
+				return
 			}
+			r.reportError(ctx, route, err)
+			writeInternalError(w)
 			return
 		}
 		if response.StatusCode() >= 500 {
@@ -58,8 +91,11 @@ func (r *Router) writeOutput[Out any](ctx context.Context, w http.ResponseWriter
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
+	if !statusAllowsBody(status) {
+		return
+	}
 	if _, err := w.Write(buffer.Bytes()); err != nil {
-		r.reportError(ctx, route, err)
+		r.reportError(ctx, route, interruptedError(nil, err))
 	}
 }
 
@@ -80,10 +116,30 @@ func (t *responseTracker) Write(p []byte) (int, error) {
 	return t.ResponseWriter.Write(p)
 }
 
+// Hijack forwards http.Hijacker so a custom Response can take over the
+// connection, counting the hijacked connection as a started response.
+func (t *responseTracker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(t.ResponseWriter).Hijack()
+	if err == nil {
+		t.wroteHeader = true
+	}
+	return conn, rw, err
+}
+
+// ReadFrom forwards io.ReaderFrom so large streams keep the fast path.
+func (t *responseTracker) ReadFrom(r io.Reader) (int64, error) {
+	t.wroteHeader = true
+	if readerFrom, ok := t.ResponseWriter.(io.ReaderFrom); ok {
+		return readerFrom.ReadFrom(r)
+	}
+	return io.Copy(t.ResponseWriter, r)
+}
+
 // Flush forwards to the underlying writer when it supports flushing, so SSE
-// keeps working through the tracker.
+// keeps working through the tracker. Flushing starts the response.
 func (t *responseTracker) Flush() {
 	if flusher, ok := t.ResponseWriter.(http.Flusher); ok {
+		t.wroteHeader = true
 		flusher.Flush()
 	}
 }
@@ -132,6 +188,9 @@ func (r *JSONResponse) WriteTo(w http.ResponseWriter) error {
 		w.Header().Set("Content-Type", "application/json")
 	}
 	w.WriteHeader(r.StatusCode())
+	if !statusAllowsBody(r.StatusCode()) {
+		return nil
+	}
 	_, err := w.Write(buffer.Bytes())
 	return err
 }
@@ -171,6 +230,9 @@ func (r *HTMLResponse) WriteTo(w http.ResponseWriter) error {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	}
 	w.WriteHeader(r.StatusCode())
+	if !statusAllowsBody(r.StatusCode()) {
+		return nil
+	}
 	_, err := w.Write(r.Body)
 	return err
 }
@@ -243,7 +305,7 @@ func (r *StreamResponse) WriteTo(w http.ResponseWriter) error {
 		w.Header().Set("Content-Type", r.ContentType)
 	}
 	w.WriteHeader(r.StatusCode())
-	if r.Body == nil {
+	if r.Body == nil || !statusAllowsBody(r.StatusCode()) {
 		return nil
 	}
 	_, err := io.Copy(w, r.Body)

@@ -1,12 +1,15 @@
 package httpx
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -265,6 +268,20 @@ func TestProblemCauseIsNeverFormattedOrSerialized(t *testing.T) {
 			}
 		}
 	}
+	problem = problem.WithFieldProblems(FieldProblem{
+		Field:   "name",
+		Message: "users.invalid",
+		Code:    "INVALID",
+		Detail:  "private field detail",
+	})
+	for _, value := range []any{problem, *problem} {
+		if got := fmt.Sprintf("%+v", value); got != problem.Error() {
+			t.Errorf("fmt.Sprintf(%%+v) = %q, want %q", got, problem.Error())
+		}
+		if got := fmt.Sprintf("%+v", value); strings.Contains(got, "Safe detail.") || strings.Contains(got, "private field detail") {
+			t.Errorf("fmt.Sprintf(%%+v) leaked detail or field problems: %s", got)
+		}
+	}
 }
 
 type startedFailureResponse struct {
@@ -448,5 +465,401 @@ func TestTypedSuccessResponsesKeepTheirExactBytes(t *testing.T) {
 	}
 	if got, want := rec.Body.String(), "{\"ok\":true}\n"; got != want {
 		t.Errorf("JSON success body: got %q, want %q", got, want)
+	}
+}
+
+func TestNoContentAndNotModifiedSendNoBodyAndNoError(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu       sync.Mutex
+		reported []error
+	)
+	router := NewRouter(Config{OnError: func(_ context.Context, _ RouteInfo, err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		reported = append(reported, err)
+	}})
+	router.Get[emptyRequest, emptyResponse]("/typed-204", func(context.Context, emptyRequest) (emptyResponse, error) {
+		return emptyResponse{}, nil
+	}).Name("typed.204").Status(http.StatusNoContent)
+	router.Get[emptyRequest, emptyResponse]("/typed-304", func(context.Context, emptyRequest) (emptyResponse, error) {
+		return emptyResponse{}, nil
+	}).Name("typed.304").Status(http.StatusNotModified)
+	router.Get[emptyRequest, *JSONResponse]("/json-204", func(context.Context, emptyRequest) (*JSONResponse, error) {
+		return JSON(http.StatusNoContent, map[string]string{"hidden": "body"}), nil
+	}).Name("json.204")
+	router.Get[emptyRequest, *JSONResponse]("/json-304", func(context.Context, emptyRequest) (*JSONResponse, error) {
+		return JSON(http.StatusNotModified, map[string]string{"hidden": "body"}), nil
+	}).Name("json.304")
+	if err := router.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	server := httptest.NewServer(router)
+	defer server.Close()
+
+	for _, test := range []struct {
+		path string
+		want int
+	}{
+		{path: "/typed-204", want: http.StatusNoContent},
+		{path: "/typed-304", want: http.StatusNotModified},
+		{path: "/json-204", want: http.StatusNoContent},
+		{path: "/json-304", want: http.StatusNotModified},
+	} {
+		response, err := http.Get(server.URL + test.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", test.path, err)
+		}
+		body, readErr := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		if readErr != nil {
+			t.Fatalf("read %s: %v", test.path, readErr)
+		}
+		if response.StatusCode != test.want {
+			t.Errorf("%s status: got %d, want %d", test.path, response.StatusCode, test.want)
+		}
+		if len(body) != 0 {
+			t.Errorf("%s body: got %q, want empty", test.path, body)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reported) != 0 {
+		t.Errorf("OnError ran for a bodyless success: got %v", reported)
+	}
+}
+
+type hijackResponse struct {
+	err error
+}
+
+func (r hijackResponse) StatusCode() int { return http.StatusSwitchingProtocols }
+
+func (r hijackResponse) Header() http.Header { return http.Header{} }
+
+func (r hijackResponse) WriteTo(w http.ResponseWriter) error {
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		return errors.New("response writer does not support hijacking")
+	}
+	if _, _, err := hijacker.Hijack(); err != nil {
+		return err
+	}
+	return r.err
+}
+
+type hijackWriter struct {
+	*countingResponseWriter
+	hijacked bool
+}
+
+func newHijackWriter() *hijackWriter {
+	return &hijackWriter{countingResponseWriter: &countingResponseWriter{}}
+}
+
+func (w *hijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.hijacked = true
+	return nil, nil, nil
+}
+
+type readerFromResponse struct {
+	body string
+}
+
+func (r readerFromResponse) StatusCode() int { return http.StatusOK }
+
+func (r readerFromResponse) Header() http.Header { return http.Header{} }
+
+func (r readerFromResponse) WriteTo(w http.ResponseWriter) error {
+	reader := io.LimitReader(strings.NewReader(r.body), int64(len(r.body)))
+	_, err := io.Copy(w, reader)
+	return err
+}
+
+type readerFromWriter struct {
+	*countingResponseWriter
+	readFromCalls int
+}
+
+func newReaderFromWriter() *readerFromWriter {
+	return &readerFromWriter{countingResponseWriter: &countingResponseWriter{}}
+}
+
+func (w *readerFromWriter) ReadFrom(r io.Reader) (int64, error) {
+	w.readFromCalls++
+	w.wroteHeader = true
+	return io.Copy(&w.body, r)
+}
+
+func TestResponseTrackerForwardsHijackAndReaderFrom(t *testing.T) {
+	t.Parallel()
+
+	sentinel := errors.New("write after hijack")
+	var (
+		mu       sync.Mutex
+		reported []error
+	)
+	router := NewRouter(Config{OnError: func(_ context.Context, _ RouteInfo, err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		reported = append(reported, err)
+	}})
+	router.Get[emptyRequest, hijackResponse]("/hijack", func(context.Context, emptyRequest) (hijackResponse, error) {
+		return hijackResponse{err: sentinel}, nil
+	}).Name("hijack.takeover")
+	router.Get[emptyRequest, readerFromResponse]("/stream", func(context.Context, emptyRequest) (readerFromResponse, error) {
+		return readerFromResponse{body: "streamed data"}, nil
+	}).Name("stream.fast")
+	if err := router.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	hijack := newHijackWriter()
+	router.ServeHTTP(hijack, httptest.NewRequest(http.MethodGet, "/hijack", nil))
+	if !hijack.hijacked {
+		t.Error("custom Response did not receive http.Hijacker")
+	}
+	if hijack.body.Len() != 0 {
+		t.Errorf("hijacked response attempted to write a body: %q", hijack.body.String())
+	}
+	if hijack.wroteHeader {
+		t.Error("hijacked response attempted to write a status")
+	}
+
+	stream := newReaderFromWriter()
+	router.ServeHTTP(stream, httptest.NewRequest(http.MethodGet, "/stream", nil))
+	if stream.readFromCalls != 1 {
+		t.Errorf("io.ReaderFrom fast path calls: got %d, want 1", stream.readFromCalls)
+	}
+	if got := stream.body.String(); got != "streamed data" {
+		t.Errorf("streamed body: got %q, want streamed data", got)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reported) != 1 {
+		t.Fatalf("OnError calls: got %d, want 1 (%v)", len(reported), reported)
+	}
+	if !errors.Is(reported[0], ErrResponseInterrupted) {
+		t.Errorf("OnError error after hijack: got %v, want ErrResponseInterrupted", reported[0])
+	}
+	if !errors.Is(reported[0], sentinel) {
+		t.Errorf("OnError error: got %v, want the error returned after hijack", reported[0])
+	}
+}
+
+type flushThenFailResponse struct {
+	err error
+}
+
+func (r flushThenFailResponse) StatusCode() int { return http.StatusOK }
+
+func (r flushThenFailResponse) Header() http.Header { return http.Header{} }
+
+func (r flushThenFailResponse) WriteTo(w http.ResponseWriter) error {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		return errors.New("response writer does not support flushing")
+	}
+	flusher.Flush()
+	return r.err
+}
+
+type flushWriter struct {
+	*countingResponseWriter
+	flushed bool
+}
+
+func newFlushWriter() *flushWriter {
+	return &flushWriter{countingResponseWriter: &countingResponseWriter{}}
+}
+
+func (w *flushWriter) Flush() {
+	w.flushed = true
+	w.wroteHeader = true
+}
+
+func TestFlushCountsResponseAsStarted(t *testing.T) {
+	t.Parallel()
+
+	sentinel := errors.New("failed after flush")
+	var (
+		mu       sync.Mutex
+		reported []error
+	)
+	router := NewRouter(Config{OnError: func(_ context.Context, _ RouteInfo, err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		reported = append(reported, err)
+	}})
+	router.Get[emptyRequest, flushThenFailResponse]("/flush", func(context.Context, emptyRequest) (flushThenFailResponse, error) {
+		return flushThenFailResponse{err: sentinel}, nil
+	}).Name("flush.fail")
+	if err := router.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	writer := newFlushWriter()
+	router.ServeHTTP(writer, httptest.NewRequest(http.MethodGet, "/flush", nil))
+	if !writer.flushed {
+		t.Fatal("custom Response did not flush")
+	}
+	if writer.body.Len() != 0 {
+		t.Errorf("error after Flush attempted a second response: %q", writer.body.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reported) != 1 {
+		t.Fatalf("OnError calls: got %d, want 1 (%v)", len(reported), reported)
+	}
+	if !errors.Is(reported[0], ErrResponseInterrupted) {
+		t.Errorf("OnError error after Flush: got %v, want ErrResponseInterrupted", reported[0])
+	}
+	if !errors.Is(reported[0], sentinel) {
+		t.Errorf("OnError error: got %v, want the error returned after Flush", reported[0])
+	}
+}
+
+type failingResponseWriter struct {
+	header      http.Header
+	writeErr    error
+	wroteHeader bool
+}
+
+func (w *failingResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = http.Header{}
+	}
+	return w.header
+}
+
+func (w *failingResponseWriter) WriteHeader(int) {
+	w.wroteHeader = true
+}
+
+func (w *failingResponseWriter) Write([]byte) (int, error) {
+	w.wroteHeader = true
+	return 0, w.writeErr
+}
+
+func TestOnErrorReceivesOriginalProblemWhenOutputWriteFails(t *testing.T) {
+	t.Parallel()
+
+	const marker = "SECRET_CAUSE_MARKER_OUTPUT_PROBLEM"
+	cause := errors.New(marker)
+	writeErr := errors.New("client disconnected")
+	problem := NewProblem(http.StatusInternalServerError, "INTERNAL_ERROR", "Internal Server Error").WithCause(cause)
+	var (
+		mu       sync.Mutex
+		reported []error
+	)
+	router := NewRouter(Config{OnError: func(_ context.Context, _ RouteInfo, err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		reported = append(reported, err)
+	}})
+	router.Get[emptyRequest, *Problem]("/problem-output", func(context.Context, emptyRequest) (*Problem, error) {
+		return problem, nil
+	}).Name("problem.output")
+	if err := router.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	writer := &failingResponseWriter{writeErr: writeErr}
+	router.ServeHTTP(writer, httptest.NewRequest(http.MethodGet, "/problem-output", nil))
+	if !writer.wroteHeader {
+		t.Fatal("problem output did not start the response")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reported) != 1 {
+		t.Fatalf("OnError calls: got %d, want 1 (%v)", len(reported), reported)
+	}
+	if !errors.Is(reported[0], cause) {
+		t.Errorf("OnError lost the original problem cause: got %v", reported[0])
+	}
+	if got, ok := errors.AsType[*Problem](reported[0]); !ok || got != problem {
+		t.Errorf("OnError lost the original problem: got %v", reported[0])
+	}
+	if !errors.Is(reported[0], writeErr) {
+		t.Errorf("OnError lost the write error: got %v", reported[0])
+	}
+	if !errors.Is(reported[0], ErrResponseInterrupted) {
+		t.Errorf("OnError error for interrupted output: got %v, want ErrResponseInterrupted", reported[0])
+	}
+}
+
+func TestInterruptedWriteFailuresWrapOriginal(t *testing.T) {
+	t.Parallel()
+
+	writeErr := errors.New("client gone")
+	cause := errors.New("database unavailable")
+	var (
+		mu       sync.Mutex
+		reported []error
+	)
+	router := NewRouter(Config{OnError: func(_ context.Context, _ RouteInfo, err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		reported = append(reported, err)
+	}})
+	router.Get[emptyRequest, emptyResponse]("/missing", func(context.Context, emptyRequest) (emptyResponse, error) {
+		return emptyResponse{}, NewProblem(http.StatusNotFound, "MISSING", "Missing")
+	}).Name("missing.fail")
+	router.Get[emptyRequest, userResponse]("/user", func(context.Context, emptyRequest) (userResponse, error) {
+		return userResponse{ID: "1", Name: "Ada"}, nil
+	}).Name("user.get")
+	router.Get[emptyRequest, emptyResponse]("/broken", func(context.Context, emptyRequest) (emptyResponse, error) {
+		return emptyResponse{}, NewProblem(http.StatusInternalServerError, "BROKEN", "Broken").
+			WithCause(cause)
+	}).Name("broken.fail")
+	if err := router.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	for _, path := range []string{"/missing", "/user", "/broken"} {
+		writer := &failingResponseWriter{writeErr: writeErr}
+		router.ServeHTTP(writer, httptest.NewRequest(http.MethodGet, path, nil))
+		if !writer.wroteHeader {
+			t.Errorf("%s did not start the response", path)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reported) != 3 {
+		t.Fatalf("OnError calls: got %d, want 3 (%v)", len(reported), reported)
+	}
+	for i, err := range reported {
+		if !errors.Is(err, ErrResponseInterrupted) {
+			t.Errorf("call %d: got %v, want ErrResponseInterrupted", i, err)
+		}
+		if !errors.Is(err, writeErr) {
+			t.Errorf("call %d: got %v, want the underlying write error", i, err)
+		}
+	}
+	if !errors.Is(reported[2], cause) {
+		t.Errorf("call 2: lost the original cause: %v", reported[2])
+	}
+	if got, ok := errors.AsType[*Problem](reported[2]); !ok || got.StatusCode() != http.StatusInternalServerError {
+		t.Errorf("call 2: lost the original 5xx problem: %v", reported[2])
+	}
+}
+
+func TestStatusAllowsBody(t *testing.T) {
+	t.Parallel()
+
+	for _, status := range []int{100, 101, 199, http.StatusNoContent, http.StatusNotModified} {
+		if statusAllowsBody(status) {
+			t.Errorf("statusAllowsBody(%d) = true, want false", status)
+		}
+	}
+	for _, status := range []int{200, 201, 205, 301, 404, 500} {
+		if !statusAllowsBody(status) {
+			t.Errorf("statusAllowsBody(%d) = false, want true", status)
+		}
 	}
 }

@@ -60,16 +60,39 @@ Runnable versions of every primary entry point live in
 ## Error reporting
 
 `Config.OnError` receives the error behind every typed-route response with
-status 500 or higher, and never runs for a 4xx. It may be called concurrently
-by many requests, so keep it safe for concurrent use. The error arrives exactly
-as the handler returned it, so `errors.Is` and `errors.AsType` work; `RouteInfo`
-carries the route name, method and pattern and deliberately omits the request
-path. An explicit `Response` returned as a success value with a 5xx status also
-reaches `OnError`.
+status 500 or higher, and every failed response write. It may be called
+concurrently by many requests, so keep it safe for concurrent use. The error
+arrives as the handler returned it, so `errors.Is` and `errors.AsType` work;
+`RouteInfo` carries the route name, method and pattern and deliberately omits
+the request path. An explicit `Response` returned as a success value with a 5xx
+status also reaches `OnError`.
+
+A write failure before the response has started becomes the normal 500. A write
+failure after it has started, for example when the client leaves during a 4xx
+problem, is reported even when the status is 4xx or a success status, wrapped
+in `ErrResponseInterrupted` so an application can filter it with `errors.Is`.
+The underlying write error and any 5xx problem the handler meant to report stay
+reachable through `errors.Is` and `errors.AsType`.
+
+`slog` uses `%+v`, so `Problem` renders only its code and title there; its
+`Detail` and field problems stay out of logs. The cause is attached separately:
 
 ```go
 router := httpx.NewRouter(httpx.Config{
 	OnError: func(ctx context.Context, route httpx.RouteInfo, err error) {
+		cause := errors.Unwrap(err)
+		if problem, ok := errors.AsType[*httpx.Problem](err); ok {
+			cause = problem.Unwrap()
+		}
+		if cause != nil {
+			slog.ErrorContext(ctx, "request failed",
+				"route", route.Name,
+				"method", route.Method,
+				"pattern", route.Pattern,
+				"error", err,
+				"cause", cause)
+			return
+		}
 		slog.ErrorContext(ctx, "request failed",
 			"route", route.Name,
 			"method", route.Method,
@@ -79,14 +102,18 @@ router := httpx.NewRouter(httpx.Config{
 })
 ```
 
+`ExampleConfig_OnError` in [`example_test.go`](example_test.go) is the runnable
+version.
+
 `Problem.WithCause` attaches an underlying error that stays reachable through
 `errors.Is`, `errors.AsType` and `Problem.Unwrap`, but never reaches the client:
-the JSON body, `Error()`, headers and `fmt` formatting omit it. A success value
+the JSON body, `Error()`, headers and `fmt` formatting omit it. `Error()` and
+`%+v` show only the code and title, and `%#v` hides the cause. A success value
 or `JSONResponse` that JSON cannot encode is encoded before the status is sent,
 so it becomes the normal 500 and reaches `OnError` instead of a success with a
-broken body. A failed response write is reported to `OnError`; once the status
-has started, such as when the client disconnects, it does not produce a second
-response.
+broken body. Responses for 1xx, 204 and 304 send no body. A custom `Response`
+keeps `http.Hijacker` and `io.ReaderFrom`, and a `Flush` counts as the response
+starting, so a later error never writes a second response.
 
 ## What v0.3.0 does
 
@@ -103,11 +130,13 @@ response.
 - **Responses.** A typed output is JSON-encoded, or an explicit `JSON`, `HTML`,
   `Redirect`, `Stream`, `SSE` or `NoContent` value controls the wire response.
   JSON is encoded before the status is sent, so an unencodable value becomes a
-  500 rather than a success with a partial body.
+  500 rather than a success with a partial body. Responses for 1xx, 204 and 304
+  send no body.
 - **Problems.** `Problem` is an RFC 9457 body and a Go error. Failures are
   `application/problem+json` with stable codes and never carry a stack trace or
-  the original error text. `WithCause` keeps the cause for logging through
-  `OnError` and `Unwrap` without exposing it in the response.
+  the original error text. `Error()` and `%+v` show only the code and title;
+  `WithCause` keeps the cause for logging through `OnError` and `Unwrap`
+  without exposing it in the response.
 - **Middleware.** Named specs in execution order, plus the configured deadline,
   trusted-proxy and CORS middleware.
 - **Descriptors.** `Router.Descriptors` describes every route, including the

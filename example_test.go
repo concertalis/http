@@ -5,9 +5,12 @@ package httpx_test
 // exported API only, which is what a consumer sees.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -147,4 +150,57 @@ func ExampleProblem() {
 	// application/problem+json
 	// {"type":"about:blank","title":"User not found","detail":"No user has that identifier.","code":"USER_NOT_FOUND","errors":[{"field":"id","message":"users.not_found","code":"UNKNOWN_ID"}],"status":404}
 	// USER_NOT_FOUND: User not found
+}
+
+// ExampleConfig_OnError reports server errors with the route identity and the
+// underlying cause, while the problem itself renders only its code and title.
+func ExampleConfig_OnError() {
+	var log bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&log, &slog.HandlerOptions{
+		ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
+			if attr.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return attr
+		},
+	}))
+
+	router := httpx.NewRouter(httpx.Config{
+		OnError: func(ctx context.Context, route httpx.RouteInfo, err error) {
+			cause := errors.Unwrap(err)
+			if problem, ok := errors.AsType[*httpx.Problem](err); ok {
+				cause = problem.Unwrap()
+			}
+			if cause != nil {
+				logger.ErrorContext(ctx, "request failed",
+					"route", route.Name,
+					"method", route.Method,
+					"pattern", route.Pattern,
+					"error", err,
+					"cause", cause)
+				return
+			}
+			logger.ErrorContext(ctx, "request failed",
+				"route", route.Name,
+				"method", route.Method,
+				"pattern", route.Pattern,
+				"error", err)
+		},
+	})
+	router.Get[struct{}, userResponse]("/users/{id}", func(context.Context, struct{}) (userResponse, error) {
+		return userResponse{}, httpx.NewProblem(http.StatusInternalServerError, "INTERNAL_ERROR", "Internal server error").
+			WithDetail("private detail that must not reach the log").
+			WithFieldProblems(httpx.FieldProblem{
+				Field:   "name",
+				Message: "users.invalid",
+				Code:    "INVALID",
+				Detail:  "private field detail",
+			}).
+			WithCause(errors.New("database unavailable"))
+	}).Name("users.get")
+
+	serve(router, http.MethodGet, "/users/1", "")
+	fmt.Print(log.String())
+	// Output:
+	// level=ERROR msg="request failed" route=users.get method=GET pattern=/users/{id} error="INTERNAL_ERROR: Internal server error" cause="database unavailable"
 }

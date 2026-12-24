@@ -60,11 +60,13 @@ func (p *Problem) Unwrap() error {
 // cause is cleared so fmt never renders the cause.
 type problemFormat Problem
 
-// Format renders a Problem without its cause. It keeps %v and %s as the code
-// and title and prints the public fields for %+v and %#v, so fmt never exposes
-// the unexported cause field.
+// Format renders a Problem without leaking its cause or private detail through
+// logging. As an error, %v, %s, %q and %+v render only the code and title, as
+// Problem.Error does; %#v and other verbs use a copy without the cause, so fmt
+// never exposes the unexported cause field. A Problem value follows the same
+// rules.
 func (p Problem) Format(s fmt.State, verb rune) {
-	if verb == 's' || verb == 'q' || (verb == 'v' && !s.Flag('#') && !s.Flag('+')) {
+	if verb == 's' || verb == 'q' || (verb == 'v' && !s.Flag('#')) {
 		_, _ = fmt.Fprintf(s, fmt.FormatString(s, verb), p.Error())
 		return
 	}
@@ -107,6 +109,9 @@ func (p *Problem) WriteTo(w http.ResponseWriter) error {
 	}
 	copyHeaders(w.Header(), p.Header())
 	w.WriteHeader(p.StatusCode())
+	if !statusAllowsBody(p.StatusCode()) {
+		return nil
+	}
 	_, err := w.Write(buffer.Bytes())
 	return err
 }

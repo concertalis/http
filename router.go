@@ -275,16 +275,34 @@ func (r *Router) reportError(ctx context.Context, route *Route, err error) {
 }
 
 // writeError renders a handler error as a problem response and reports 5xx
-// errors to OnError with the original error, including a wrapped *Problem.
+// errors to OnError with the original error, including a wrapped *Problem. A
+// write failure after the response started is reported wrapped in
+// ErrResponseInterrupted, even for a 4xx problem.
 func (r *Router) writeError(ctx context.Context, route *Route, w http.ResponseWriter, err error) {
 	if problem, ok := errors.AsType[*Problem](err); ok {
 		status := problem.StatusCode()
+		tracker := &responseTracker{ResponseWriter: w}
+		writeErr := problem.WriteTo(tracker)
+		if writeErr == nil {
+			if status >= 500 {
+				r.reportError(ctx, route, err)
+			}
+			return
+		}
+		if tracker.wroteHeader {
+			var original error
+			if status >= 500 {
+				original = err
+			}
+			r.reportError(ctx, route, interruptedError(original, writeErr))
+			return
+		}
 		if status >= 500 {
 			r.reportError(ctx, route, err)
-		}
-		if writeErr := problem.WriteTo(w); writeErr != nil && status < 500 {
+		} else {
 			r.reportError(ctx, route, writeErr)
 		}
+		writeInternalError(w)
 		return
 	}
 	r.reportError(ctx, route, err)

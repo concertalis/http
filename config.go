@@ -58,12 +58,15 @@ func (e *ConfigError) Unwrap() error {
 // ConfigError in Validate.
 type Config struct {
 	// OnError receives the error behind every response with status 500 or
-	// higher from a typed route, including a 5xx *Problem, a wrapped error, a
-	// failed JSON encoding and a failed response write. It does not run for
-	// 4xx responses. It may be called by many requests at once. The error is
-	// passed exactly as the handler returned it, so errors.Is and
-	// errors.AsType work; RouteInfo names the route without the request path.
-	// Without OnError nothing changes.
+	// higher from a typed route, including a 5xx *Problem, a wrapped error, the
+	// nil-handler error, a failed JSON encoding and an explicit 5xx Response.
+	// It also receives response write failures: a failure before the response
+	// started becomes the normal 500, while a failure after it started is
+	// wrapped in ErrResponseInterrupted and is reported even for a 4xx or
+	// success response. It may be called by many requests at once. The error is
+	// passed as the handler returned it, so errors.Is and errors.AsType work;
+	// RouteInfo names the route without the request path. Without OnError
+	// nothing changes.
 	OnError        func(ctx context.Context, route RouteInfo, err error)
 	TrustedProxies []string
 	CORS           CORSPolicy
