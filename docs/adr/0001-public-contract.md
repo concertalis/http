@@ -743,7 +743,7 @@ gap as a 501 rather than claiming it.
   `handles` edge must also write its `authorizes` edges. `intelligence` relies
   on this when it treats a route with a `handles` edge and no `authorizes` edge
   as a declared security violation.
-- **2026-12-24 — error reporting, response encoding and binding helpers (Status: Proposed).**
+- **2026-12-24 — error reporting, response encoding and binding helpers (Status: Accepted).**
   Added `Config.OnError func(ctx context.Context, route RouteInfo, err error)`
   and `RouteInfo{Name, Method, Pattern string}`. `OnError` receives the error
   behind every typed-route response with status 500 or higher (a 5xx
@@ -767,8 +767,9 @@ gap as a 501 rather than claiming it.
   of structs, and `json.RawMessage`) are described with `SourceBody` and
   `application/json`, matching what binding decodes; `struct{}` still has no
   sources and no content type. The module now requires `validator v0.2.0`.
-  This amendment is **Proposed** until Andy accepts it.
-- **2026-12-24 — error-reporting repairs (Status: Proposed).** Corrects the
+  Andy accepted this
+  amendment on 2026-12-24.
+- **2026-12-24 — error-reporting repairs (Status: Accepted).** Corrects the
   previous 2026-12-24 amendment. `Config.OnError` still receives the errors
   behind 5xx responses, and also receives failed response writes. A failure
   before the response started becomes the normal 500; a failure after it
@@ -785,9 +786,9 @@ gap as a 501 rather than claiming it.
   `http.Hijacker` and `io.ReaderFrom`; a successful hijack, read-from or flush
   counts as the response starting, so a later failure cannot write a second
   response or turn a hijacked connection into a 500. The README example logs
-  the cause separately through `Problem.Unwrap`. This amendment is **Proposed**
-  until Andy accepts it.
-- **2026-12-24 — embedded structs in request binding (Status: Proposed).**
+  the cause separately through `Problem.Unwrap`. Andy accepted this
+  amendment on 2026-12-24.
+- **2026-12-24 — embedded structs in request binding (Status: Accepted).**
   Fields of an embedded struct without its own JSON name are treated as fields
   of the input for path, query, header and body sources. Names, conflicts,
   embedded pointers and unexported embedded types follow `encoding/json`:
@@ -803,7 +804,8 @@ gap as a 501 rather than claiming it.
   `RequestDescriptor.Sources`. `{"Address":{...}}` is no longer accepted for an
   embedded struct without a JSON name; its fields are sent at the top level as
   `encoding/json` does, and an embedded field needs a JSON name to remain a
-  nested object. This amendment is **Proposed** until Andy accepts it.
+  nested object. Andy accepted this
+  amendment on 2026-12-24.
 
 ## Specification examples
 
