@@ -45,8 +45,9 @@ func (p Presence) String() string {
 
 // Bindings records the presence of every field the binder observed. A key is
 // the source name: a path, query or header tag value, or the JSON name of a body
-// field. It is the transport half of the validator contract, which needs to
-// distinguish a missing field from an explicit zero.
+// field, including a field promoted from an embedded struct. It is the
+// transport half of the validator contract, which needs to distinguish a
+// missing field from an explicit zero.
 type Bindings struct {
 	fields map[string]Presence
 }
@@ -210,21 +211,39 @@ func bindBody(value reflect.Value, fields []fieldBinding, raw map[string]json.Ra
 		}
 	}
 
+	keys := make([]string, 0, len(raw))
+	for key := range raw {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+
 	unknown := make([]string, 0)
-	for key, member := range raw {
+	for _, key := range keys {
+		member := raw[key]
 		index, ok := byName[key]
 		if !ok {
-			index, ok = caseInsensitive(byName, key)
+			for fieldIndex, field := range fields {
+				if field.source == SourceBody && strings.EqualFold(field.name, key) {
+					index, ok = fieldIndex, true
+					break
+				}
+			}
 		}
 		if !ok {
 			unknown = append(unknown, key)
 			continue
 		}
 		field := fields[index]
-		target := value.FieldByIndex(field.index)
+		target, err := resolveField(value, field.index)
+		if err != nil {
+			return unsettableField(field.name)
+		}
 		if bytes.Equal(bytes.TrimSpace(member), []byte("null")) {
 			bindings.fields[field.name] = PresenceNull
 			continue
+		}
+		if !target.CanAddr() || !target.Addr().CanInterface() {
+			return unsettableField(field.name)
 		}
 		if err := json.Unmarshal(member, target.Addr().Interface()); err != nil {
 			return fieldProblem(field.name, err)
@@ -251,12 +270,18 @@ func bindBody(value reflect.Value, fields []fieldBinding, raw map[string]json.Ra
 func bindPathQueryHeader(value reflect.Value, fields []fieldBinding, req *http.Request, bindings *Bindings) error {
 	query := req.URL.Query()
 	for _, field := range fields {
-		target := value.FieldByIndex(field.index)
 		switch field.source {
 		case SourcePath:
 			raw := req.PathValue(field.name)
 			if raw == "" {
 				continue
+			}
+			target, err := resolveField(value, field.index)
+			if err != nil {
+				return unsettableField(field.name)
+			}
+			if !target.CanSet() {
+				return unsettableField(field.name)
 			}
 			bindings.fields[field.name] = PresencePresent
 			if err := setScalar(target, []string{raw}); err != nil {
@@ -267,6 +292,13 @@ func bindPathQueryHeader(value reflect.Value, fields []fieldBinding, req *http.R
 			if !ok {
 				continue
 			}
+			target, err := resolveField(value, field.index)
+			if err != nil {
+				return unsettableField(field.name)
+			}
+			if !target.CanSet() {
+				return unsettableField(field.name)
+			}
 			bindings.fields[field.name] = PresencePresent
 			if err := setScalar(target, values); err != nil {
 				return invalidValue(field.name, target)
@@ -276,6 +308,13 @@ func bindPathQueryHeader(value reflect.Value, fields []fieldBinding, req *http.R
 			if len(values) == 0 {
 				continue
 			}
+			target, err := resolveField(value, field.index)
+			if err != nil {
+				return unsettableField(field.name)
+			}
+			if !target.CanSet() {
+				return unsettableField(field.name)
+			}
 			bindings.fields[field.name] = PresencePresent
 			if err := setScalar(target, values); err != nil {
 				return invalidValue(field.name, target)
@@ -283,48 +322,6 @@ func bindPathQueryHeader(value reflect.Value, fields []fieldBinding, req *http.R
 		}
 	}
 	return nil
-}
-
-// fieldBinding records one DTO field's source and the name it answers to.
-type fieldBinding struct {
-	name   string
-	index  []int
-	source Source
-}
-
-// describeFields reads the source tags of a flat DTO struct. A field with no
-// source tag participates in the JSON body. A multipart field is recorded as a
-// source but is not decoded by this wave.
-func describeFields(t reflect.Type) []fieldBinding {
-	uploadType := reflect.TypeFor[Upload]()
-	fields := make([]fieldBinding, 0, t.NumField())
-	for index := range t.NumField() {
-		field := t.Field(index)
-		if !field.IsExported() {
-			continue
-		}
-		binding := fieldBinding{index: []int{index}, source: SourceBody}
-		switch {
-		case field.Type == uploadType || field.Type == reflect.SliceOf(uploadType):
-			binding.source = SourceMultipart
-			binding.name = field.Name
-		case field.Tag.Get("path") != "":
-			binding.source = SourcePath
-			binding.name = field.Tag.Get("path")
-		case field.Tag.Get("query") != "":
-			binding.source = SourceQuery
-			binding.name = field.Tag.Get("query")
-		case field.Tag.Get("header") != "":
-			binding.source = SourceHeader
-			binding.name = field.Tag.Get("header")
-		case field.Tag.Get("json") == "-":
-			continue
-		default:
-			binding.name = jsonName(field)
-		}
-		fields = append(fields, binding)
-	}
-	return fields
 }
 
 // setScalar parses a source value into the field's Go type. A repeated query
@@ -392,23 +389,6 @@ func setScalar(field reflect.Value, raw []string) error {
 		return fmt.Errorf("httpx: source value cannot be assigned to %s", field.Type())
 	}
 	return nil
-}
-
-func jsonName(field reflect.StructField) string {
-	name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
-	if name == "" {
-		return field.Name
-	}
-	return name
-}
-
-func caseInsensitive(byName map[string]int, key string) (int, bool) {
-	for name, index := range byName {
-		if strings.EqualFold(name, key) {
-			return index, true
-		}
-	}
-	return 0, false
 }
 
 // invalidValue reports a source value that does not parse as the field's type.

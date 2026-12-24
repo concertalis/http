@@ -41,6 +41,16 @@ to [Semantic Versioning](https://semver.org/).
   `http.Hijacker` and `io.ReaderFrom`; a successful hijack, read-from or flush
   counts as the response starting, so a later error cannot add a second
   response or turn a hijacked connection into a 500.
+- Request binding now promotes fields of embedded structs for path, query,
+  header and body sources following `encoding/json` rules for names, conflicts,
+  embedded pointers and unexported embedded types. An embedded struct with its
+  own JSON name remains a normal nested object, and an embedded type with its
+  own `UnmarshalJSON` or `UnmarshalText` stays one value. Promoted fields are
+  included in `Bindings.Presence`, unknown-field handling and the request
+  descriptor sources, and an embedded pointer is allocated only when the
+  request supplies one of its fields. `{"Address":{...}}` is no longer accepted
+  for an embedded struct without a JSON name; send its fields at the top
+  level.
 - Non-struct typed inputs (maps, slices including slices of structs, and
   `json.RawMessage`) are now described with `SourceBody` and `application/json`
   to match how binding decodes them. `struct{}` still has no sources.

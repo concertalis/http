@@ -141,24 +141,37 @@ func requestSources(t reflect.Type) []Source {
 		return []Source{SourceBody}
 	}
 
-	uploadType := reflect.TypeFor[Upload]()
 	found := make(map[Source]bool, 5)
+	hasEmbedded := false
 	for field := range t.Fields() {
-		if field.Type == uploadType || field.Type == reflect.SliceOf(uploadType) {
-			found[SourceMultipart] = true
-			continue
+		if field.Anonymous {
+			hasEmbedded = true
+			break
 		}
-		switch {
-		case field.Tag.Get("path") != "":
-			found[SourcePath] = true
-		case field.Tag.Get("query") != "":
-			found[SourceQuery] = true
-		case field.Tag.Get("header") != "":
-			found[SourceHeader] = true
-		case field.Tag.Get("json") == "-":
-			// An explicitly ignored field carries no source.
-		default:
-			found[SourceBody] = true
+	}
+	if hasEmbedded {
+		for _, field := range describeFields(t) {
+			found[field.source] = true
+		}
+	} else {
+		uploadType := reflect.TypeFor[Upload]()
+		for field := range t.Fields() {
+			if field.Type == uploadType || field.Type == reflect.SliceOf(uploadType) {
+				found[SourceMultipart] = true
+				continue
+			}
+			switch {
+			case field.Tag.Get("path") != "":
+				found[SourcePath] = true
+			case field.Tag.Get("query") != "":
+				found[SourceQuery] = true
+			case field.Tag.Get("header") != "":
+				found[SourceHeader] = true
+			case field.Tag.Get("json") == "-":
+				// An explicitly ignored field carries no source.
+			default:
+				found[SourceBody] = true
+			}
 		}
 	}
 	order := []Source{SourcePath, SourceQuery, SourceHeader, SourceBody, SourceMultipart}

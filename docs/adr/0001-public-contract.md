@@ -787,6 +787,23 @@ gap as a 501 rather than claiming it.
   response or turn a hijacked connection into a 500. The README example logs
   the cause separately through `Problem.Unwrap`. This amendment is **Proposed**
   until Andy accepts it.
+- **2026-12-24 — embedded structs in request binding (Status: Proposed).**
+  Fields of an embedded struct without its own JSON name are treated as fields
+  of the input for path, query, header and body sources. Names, conflicts,
+  embedded pointers and unexported embedded types follow `encoding/json`:
+  shallower fields dominate, JSON tags win ties at the same depth, ambiguous
+  same-depth fields are dropped, and a field of an unexported embedded struct
+  is included. An embedded struct with its own JSON name stays a normal nested
+  object, and an embedded type with its own `UnmarshalJSON` or `UnmarshalText`
+  stays one value and is not flattened. An embedded pointer is allocated only
+  when the request contains one of its fields (including an explicit null for a
+  body field); absent fields leave it nil, and an unexported embedded pointer
+  or a type that embeds itself returns a problem rather than panicking.
+  Promoted fields are included in `Bindings.Presence`, unknown-field errors and
+  `RequestDescriptor.Sources`. `{"Address":{...}}` is no longer accepted for an
+  embedded struct without a JSON name; its fields are sent at the top level as
+  `encoding/json` does, and an embedded field needs a JSON name to remain a
+  nested object. This amendment is **Proposed** until Andy accepts it.
 
 ## Specification examples
 

@@ -126,7 +126,9 @@ starting, so a later error never writes a second response.
   whether each field was absent, null or present, so `validator` sees the same
   three facts the request carried. `FieldOf(bindings, name, value)` turns that
   presence and decoded value into a `validator.Field` without a `switch` at the
-  call site.
+  call site. Fields of embedded structs are promoted for every source following
+  `encoding/json`'s names, conflicts, embedded pointers and unexported embedded
+  type rules.
 - **Responses.** A typed output is JSON-encoded, or an explicit `JSON`, `HTML`,
   `Redirect`, `Stream`, `SSE` or `NoContent` value controls the wire response.
   JSON is encoded before the status is sent, so an unencodable value becomes a
@@ -148,6 +150,25 @@ starting, so a later error never writes a second response.
   keeps its registration span. Non-struct typed inputs such as maps, slices and
   `json.RawMessage` are described with the body source and
   `application/json`; `struct{}` still has no sources.
+
+### Embedded structs
+
+An embedded struct without a JSON name contributes its fields to the input for
+every source, so shared paging settings tagged with `query`, `path` or `header`
+are filled from those request parts and JSON fields are flattened. Names,
+conflicts, embedded pointers and unexported embedded types follow
+`encoding/json`. An embedded struct with its own JSON name (`json:"address"`)
+stays a normal nested object, and an embedded type with its own `UnmarshalJSON`
+or `UnmarshalText` stays one value rather than being flattened. An embedded
+pointer is allocated only when the request contains one of its fields; absent
+fields leave it nil, and an unexported embedded pointer or a self-embedding type
+returns a normal problem instead of panicking. Promoted fields appear in
+`Bindings.Presence`, unknown-field handling and the descriptor's sources.
+
+An embedded struct without a JSON name is no longer accepted as a nested
+`{"Address":{...}}` object; send its fields at the top level, as
+`encoding/json` does. Give the embedded field a JSON name to keep a nested
+object.
 
 ### Known limitations
 
