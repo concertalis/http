@@ -35,7 +35,11 @@ type userResponse struct {
 // example can assert on a real net/http round trip.
 func serve(handler http.Handler, method, target, body string) *httptest.ResponseRecorder {
 	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, httptest.NewRequest(method, target, strings.NewReader(body)))
+	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	handler.ServeHTTP(recorder, req)
 	return recorder
 }
 
@@ -137,7 +141,7 @@ func ExampleProblem() {
 		})
 
 	recorder := httptest.NewRecorder()
-	if err := problem.WriteTo(recorder); err != nil {
+	if err := problem.WriteTo(context.Background(), recorder); err != nil {
 		fmt.Println(err)
 		return
 	}

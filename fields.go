@@ -4,10 +4,13 @@ import (
 	"cmp"
 	"encoding"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -26,6 +29,7 @@ type fieldCandidate struct {
 
 var (
 	jsonUnmarshalerType = reflect.TypeFor[json.Unmarshaler]()
+	jsonDecoderType     = reflect.TypeFor[jsonv2.UnmarshalerFrom]()
 	textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
 	errUnsettableField  = errors.New("httpx: request field cannot be set")
 )
@@ -231,16 +235,36 @@ func describePlainFields(t reflect.Type) []fieldBinding {
 }
 
 func hasCustomUnmarshaler(t reflect.Type) bool {
-	if t.Implements(jsonUnmarshalerType) || t.Implements(textUnmarshalerType) {
-		return true
-	}
 	if t.Kind() != reflect.Pointer {
-		pointer := reflect.PointerTo(t)
-		if pointer.Implements(jsonUnmarshalerType) || pointer.Implements(textUnmarshalerType) {
-			return true
+		t = reflect.PointerTo(t) // Its method set includes the value's methods.
+	}
+	return t.Implements(jsonUnmarshalerType) || t.Implements(jsonDecoderType) || t.Implements(textUnmarshalerType)
+}
+
+// checkJSONTags reports the first struct whose json tags the decoder refuses.
+// Without it, each request with that struct would be answered with a 400.
+func checkJSONTags(t reflect.Type, seen map[reflect.Type]bool) error {
+	if seen[t] || hasCustomUnmarshaler(t) {
+		return nil
+	}
+	seen[t] = true
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
+		return checkJSONTags(t.Elem(), seen)
+	case reflect.Struct:
+		if err := jsonv2.Unmarshal([]byte("{}"), reflect.New(t).Interface(), requestJSON); err != nil {
+			return err
+		}
+		for field := range t.Fields() {
+			if !field.IsExported() && !field.Anonymous || field.Tag.Get("json") == "-" {
+				continue
+			}
+			if err := checkJSONTags(field.Type, seen); err != nil {
+				return err
+			}
 		}
 	}
-	return false
+	return nil
 }
 
 // isValidTagName follows encoding/json's JSON tag-name rule.
@@ -289,4 +313,66 @@ func unsettableField(name string) *Problem {
 			Message: "httpx.invalid_value",
 			Detail:  "The field cannot be set.",
 		})
+}
+
+func (r *Route) validateBindings() []error {
+	if r.inputType == nil {
+		return nil
+	}
+	t := r.inputType
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	_, path, _ := strings.Cut(r.pattern, "/")
+	names := make(map[string]Source, len(r.fields))
+	var errs []error
+	body := r.body.typ
+	if body == nil {
+		body = t
+	}
+	if err := checkJSONTags(body, make(map[reflect.Type]bool)); err != nil {
+		errs = append(errs, r.invalid(err.Error()))
+	}
+	for _, field := range r.fields {
+		name := field.name
+		if other, ok := names[name]; ok && other != field.source {
+			errs = append(errs, r.invalid(fmt.Sprintf("binding name %q is used by %s and %s", name, other, field.source)))
+		}
+		names[name] = field.source
+		switch field.source {
+		case SourcePath:
+			if !slices.ContainsFunc(strings.Split(path, "/"), func(segment string) bool {
+				return segment == "{"+name+"}" || segment == "{"+name+"...}"
+			}) {
+				errs = append(errs, r.invalid(fmt.Sprintf("path field %q is missing from the pattern", name)))
+			}
+			fallthrough
+		case SourceQuery, SourceHeader:
+			typ := t.FieldByIndex(field.index).Type
+			if !canBindScalar(typ) {
+				errs = append(errs, r.invalid(fmt.Sprintf("%s field %q cannot bind %s", field.source, name, typ)))
+			}
+		}
+	}
+	return errs
+}
+
+func canBindScalar(t reflect.Type) bool {
+	var seen []reflect.Type
+	for t.Kind() == reflect.Slice {
+		if slices.Contains(seen, t) {
+			return false
+		}
+		seen = append(seen, t)
+		t = t.Elem()
+	}
+	switch t.Kind() {
+	case reflect.String, reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64:
+		return true
+	default:
+		return t == reflect.TypeFor[time.Time]()
+	}
 }

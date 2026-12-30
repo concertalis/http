@@ -11,10 +11,120 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/concertalis/validator"
 )
 
 type createUserRequest struct {
 	Name string `json:"name"`
+}
+
+func TestValidateWithRejectsDifferentInputType(t *testing.T) {
+	t.Parallel()
+
+	var reported error
+	router := NewRouter(Config{OnError: func(_ context.Context, _ RouteInfo, err error) { reported = err }})
+	router.Post("/", func(context.Context, *createUserRequest) (emptyResponse, error) {
+		t.Error("handler ran with an incompatible validator")
+		return emptyResponse{}, nil
+	}).ValidateWith(func(createUserRequest, Bindings) validator.Violations { return nil })
+	if _, ok := errors.AsType[*RouteError](router.Validate()); !ok {
+		t.Fatal("Validate did not report an incompatible validator as a RouteError")
+	}
+	rec := serve(t, router, http.MethodPost, "/", `{}`)
+	if rec.Code != http.StatusInternalServerError || !errors.Is(reported, ErrInvalidRoute) {
+		t.Fatalf("got %d %s, reported %v; want a 500 and route error", rec.Code, rec.Body, reported)
+	}
+}
+
+func TestValidateChecksBindingDeclarations(t *testing.T) {
+	t.Parallel()
+
+	type shared struct {
+		ID   string `path:"id"`
+		Name string `json:"id"`
+	}
+	router := NewRouter(Config{})
+	handler := func(context.Context, shared) (emptyResponse, error) { return emptyResponse{}, nil }
+	router.Post("/has/{id...}", handler)
+	router.Post("/missing/{other}", handler)
+	router.Get("/bad", func(context.Context, struct {
+		Limit *int `query:"limit"`
+	},
+	) (emptyResponse, error) {
+		return emptyResponse{}, nil
+	}).Status(42)
+	err := router.Validate()
+	if !errors.Is(err, ErrInvalidRoute) {
+		t.Fatalf("Validate = %v, want registration errors", err)
+	}
+	for _, diagnostic := range []string{
+		`POST /has/{id...}: binding name "id" is used by path and body`,
+		`POST /missing/{other}: path field "id" is missing from the pattern`,
+		`GET /bad: query field "limit" cannot bind *int`,
+		`GET /bad: invalid HTTP status 42`,
+	} {
+		if !strings.Contains(err.Error(), diagnostic) {
+			t.Errorf("missing %q in %v", diagnostic, err)
+		}
+	}
+}
+
+func TestRouteBodyLimitIncludesRawRoutesAndOverrides(t *testing.T) {
+	t.Parallel()
+
+	router := NewRouter(Config{MaxBodyBytes: 2})
+	read := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if _, err := io.Copy(io.Discard, req.Body); err != nil {
+			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				return
+			}
+			t.Errorf("unexpected read error: %v", err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	router.Handle(http.MethodPost, "/raw", read)
+	router.Handle(http.MethodPost, "/upload", read).MaxBodyBytes(4)
+	router.Handle(http.MethodPost, "/unlimited", read).MaxBodyBytes(-1)
+	router.Post("/default", func(context.Context, struct{}) (emptyResponse, error) {
+		return emptyResponse{}, nil
+	}).MaxBodyBytes(0)
+	for _, tc := range []struct {
+		path, body string
+		status     int
+	}{
+		{"/raw", "123", http.StatusRequestEntityTooLarge},
+		{"/upload", "1234", http.StatusNoContent},
+		{"/upload", "12345", http.StatusRequestEntityTooLarge},
+		{"/unlimited", "12345", http.StatusNoContent},
+		{"/default", "{ }", http.StatusOK},
+	} {
+		if rec := serve(t, router, http.MethodPost, tc.path, tc.body); rec.Code != tc.status {
+			t.Errorf("%s: got %d %s, want %d", tc.path, rec.Code, rec.Body, tc.status)
+		}
+	}
+}
+
+func TestExplicitResponseDescriptorStatuses(t *testing.T) {
+	t.Parallel()
+
+	router := NewRouter(Config{})
+	noContent := router.Delete("/item", func(context.Context, emptyRequest) (*NoContentResponse, error) {
+		return NoContent(), nil
+	})
+	redirect := router.Get("/old", func(context.Context, emptyRequest) (*RedirectResponse, error) {
+		return Redirect(http.StatusFound, "/new"), nil
+	})
+	for _, tc := range []struct {
+		route *Route
+		want  int
+	}{{noContent, http.StatusNoContent}, {redirect, http.StatusFound}} {
+		d := tc.route.Descriptor()
+		if !slices.Equal(d.Response.Statuses, []int{tc.want}) {
+			t.Errorf("%s: described %v, want [%d]", d.Pattern, d.Response.Statuses, tc.want)
+		}
+	}
 }
 
 func TestDescriptorNonStructInputsUseJSONBody(t *testing.T) {
@@ -117,6 +227,9 @@ func serve(t *testing.T, handler http.Handler, method, target, body string) *htt
 		reader = strings.NewReader(body)
 	}
 	req := httptest.NewRequest(method, target, reader)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	return rec

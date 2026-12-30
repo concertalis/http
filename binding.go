@@ -1,16 +1,11 @@
 package httpx
 
 import (
-	"bytes"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
+	"net/url"
 	"reflect"
-	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/concertalis/validator"
@@ -89,24 +84,31 @@ type routeValidation func(value any, bindings Bindings) validator.Violations
 func (r *Route) ValidateWith[In any](validate func(in In, bindings Bindings) validator.Violations) *Route {
 	if validate == nil {
 		r.validate = nil
+		r.validationErr = nil
 		return r
 	}
+	if reflect.TypeFor[In]() != r.inputType {
+		r.validate = nil
+		r.validationErr = r.invalid("ValidateWith input type differs from the handler input")
+		return r
+	}
+	r.validationErr = nil
 	r.validate = func(value any, bindings Bindings) validator.Violations {
-		in, ok := value.(In)
-		if !ok {
-			return nil
-		}
-		return validate(in, bindings)
+		return validate(*value.(*In), bindings)
 	}
 	return r
 }
 
 // bindRequest decodes a typed input value from path, query, header and JSON body
-// sources. Body decoding rejects unknown fields and exactly one JSON value; the
-// default or configured MaxBodyBytes bounds everything read.
-func bindRequest[In any](route *Route, w http.ResponseWriter, req *http.Request) (In, Bindings, error) {
+// sources. A non-empty JSON body must contain exactly one value.
+func bindRequest[In any](route *Route, req *http.Request) (In, Bindings, error) {
 	var in In
 	bindings := Bindings{fields: make(map[string]Presence)}
+	query, err := url.ParseQuery(req.URL.RawQuery)
+	if err != nil {
+		return in, bindings, invalidRequest().WithDetail("The request query is malformed.").
+			WithFieldProblems(FieldProblem{Field: "query", Code: "INVALID_VALUE", Message: "httpx.invalid_value"})
+	}
 	value := reflect.ValueOf(&in).Elem()
 	for value.Kind() == reflect.Pointer {
 		if value.IsNil() {
@@ -114,211 +116,57 @@ func bindRequest[In any](route *Route, w http.ResponseWriter, req *http.Request)
 		}
 		value = value.Elem()
 	}
+	body, err := readRequestBody(req)
+	if err != nil {
+		return in, bindings, err
+	}
 	if value.Kind() != reflect.Struct {
-		return in, bindings, bindNonStruct(&in, route, w, req)
-	}
-
-	body, err := readRequestBody(route, w, req)
-	if err != nil {
-		return in, bindings, err
-	}
-	raw, err := decodeBodyObject(body)
-	if err != nil {
+		err := decodeNonStruct(body, &in)
 		return in, bindings, err
 	}
 
-	fields := describeFields(value.Type())
-	for _, field := range fields {
+	for _, field := range route.fields {
 		if field.source == SourceMultipart {
 			return in, bindings, NewProblem(http.StatusNotImplemented, "NOT_IMPLEMENTED", "Not Implemented").
 				WithDetail("Multipart request binding is not part of this release.")
 		}
 	}
-	if err := bindBody(value, fields, raw, &bindings); err != nil {
+	if err := route.body.bind(body, value, &bindings); err != nil {
 		return in, bindings, err
 	}
-	if err := bindPathQueryHeader(value, fields, req, &bindings); err != nil {
+	if err := bindPathQueryHeader(value, route.fields, req, query, &bindings); err != nil {
 		return in, bindings, err
 	}
 	return in, bindings, nil
 }
 
-// bindNonStruct decodes a body into a non-struct input, which has no field tags
-// to consult. Presence is not tracked for such a value.
-func bindNonStruct[In any](in *In, route *Route, w http.ResponseWriter, req *http.Request) error {
-	body, err := readRequestBody(route, w, req)
-	if err != nil {
-		return err
-	}
-	if len(bytes.TrimSpace(body)) == 0 {
-		return nil
-	}
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(in); err != nil {
-		return decodeProblem(err)
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return decodeProblem(errTrailingData)
-	}
-	return nil
-}
-
-// readRequestBody applies the request body limit and reads the body once. A
-// zero MaxBodyBytes uses DefaultMaxBodyBytes; a negative value disables the
-// limit explicitly.
-func readRequestBody(route *Route, w http.ResponseWriter, req *http.Request) ([]byte, error) {
-	if req.Body == nil || req.Body == http.NoBody {
-		return nil, nil
-	}
-	limit := route.router.cfg.MaxBodyBytes
-	if limit == 0 {
-		limit = DefaultMaxBodyBytes
-	}
-	var reader io.Reader = req.Body
-	if limit > 0 {
-		reader = http.MaxBytesReader(w, req.Body, limit)
-	}
-	body, err := io.ReadAll(reader)
-	if err != nil {
-		return nil, decodeProblem(err)
-	}
-	return body, nil
-}
-
-// decodeBodyObject decodes one JSON object into raw members so the binder can
-// tell an absent key from an explicit null.
-func decodeBodyObject(body []byte) (map[string]json.RawMessage, error) {
-	if len(bytes.TrimSpace(body)) == 0 {
-		return map[string]json.RawMessage{}, nil
-	}
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, decodeProblem(err)
-	}
-	return raw, nil
-}
-
-func bindBody(value reflect.Value, fields []fieldBinding, raw map[string]json.RawMessage, bindings *Bindings) error {
-	if len(raw) == 0 {
-		return nil
-	}
-	byName := make(map[string]int, len(fields))
-	for index, field := range fields {
-		if field.source == SourceBody {
-			byName[field.name] = index
-		}
-	}
-
-	keys := make([]string, 0, len(raw))
-	for key := range raw {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-
-	unknown := make([]string, 0)
-	for _, key := range keys {
-		member := raw[key]
-		index, ok := byName[key]
-		if !ok {
-			for fieldIndex, field := range fields {
-				if field.source == SourceBody && strings.EqualFold(field.name, key) {
-					index, ok = fieldIndex, true
-					break
-				}
-			}
-		}
-		if !ok {
-			unknown = append(unknown, key)
-			continue
-		}
-		field := fields[index]
-		target, err := resolveField(value, field.index)
-		if err != nil {
-			return unsettableField(field.name)
-		}
-		if bytes.Equal(bytes.TrimSpace(member), []byte("null")) {
-			bindings.fields[field.name] = PresenceNull
-			continue
-		}
-		if !target.CanAddr() || !target.Addr().CanInterface() {
-			return unsettableField(field.name)
-		}
-		if err := json.Unmarshal(member, target.Addr().Interface()); err != nil {
-			return fieldProblem(field.name, err)
-		}
-		bindings.fields[field.name] = PresencePresent
-	}
-	if len(unknown) > 0 {
-		slices.Sort(unknown)
-		problem := invalidRequest().
-			WithDetail("The request body contains fields this endpoint does not accept.")
-		for _, name := range unknown {
-			problem = problem.WithFieldProblems(FieldProblem{
-				Field:   name,
-				Code:    "UNKNOWN_FIELD",
-				Message: "httpx.unknown_field",
-				Detail:  "The field is not part of the request DTO.",
-			})
-		}
-		return problem
-	}
-	return nil
-}
-
-func bindPathQueryHeader(value reflect.Value, fields []fieldBinding, req *http.Request, bindings *Bindings) error {
-	query := req.URL.Query()
+func bindPathQueryHeader(value reflect.Value, fields []fieldBinding, req *http.Request, query url.Values, bindings *Bindings) error {
 	for _, field := range fields {
+		var values []string
 		switch field.source {
 		case SourcePath:
 			raw := req.PathValue(field.name)
-			if raw == "" {
-				continue
-			}
-			target, err := resolveField(value, field.index)
-			if err != nil {
-				return unsettableField(field.name)
-			}
-			if !target.CanSet() {
-				return unsettableField(field.name)
-			}
-			bindings.fields[field.name] = PresencePresent
-			if err := setScalar(target, []string{raw}); err != nil {
-				return invalidValue(field.name, target)
+			if raw != "" {
+				values = []string{raw}
 			}
 		case SourceQuery:
-			values, ok := query[field.name]
-			if !ok {
-				continue
-			}
-			target, err := resolveField(value, field.index)
-			if err != nil {
-				return unsettableField(field.name)
-			}
-			if !target.CanSet() {
-				return unsettableField(field.name)
-			}
-			bindings.fields[field.name] = PresencePresent
-			if err := setScalar(target, values); err != nil {
-				return invalidValue(field.name, target)
-			}
+			values = query[field.name]
 		case SourceHeader:
-			values := req.Header.Values(field.name)
-			if len(values) == 0 {
-				continue
-			}
-			target, err := resolveField(value, field.index)
-			if err != nil {
-				return unsettableField(field.name)
-			}
-			if !target.CanSet() {
-				return unsettableField(field.name)
-			}
-			bindings.fields[field.name] = PresencePresent
-			if err := setScalar(target, values); err != nil {
-				return invalidValue(field.name, target)
-			}
+			values = req.Header.Values(field.name)
+		}
+		if len(values) == 0 {
+			continue
+		}
+		target, err := resolveField(value, field.index)
+		if err != nil || !target.CanSet() {
+			return unsettableField(field.name)
+		}
+		bindings.fields[field.name] = PresencePresent
+		if !canBindScalar(target.Type()) {
+			return invalidValue(field.name, target)
+		}
+		if err := setScalar(target, values); err != nil {
+			return invalidValue(field.name, target)
 		}
 	}
 	return nil
@@ -403,117 +251,18 @@ func invalidValue(name string, field reflect.Value) *Problem {
 		})
 }
 
-// fieldProblem converts one field's decoding failure into a 400 problem.
-func fieldProblem(name string, err error) *Problem {
-	if typeErr, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
-		field := name
-		if typeErr.Field != "" && typeErr.Field != name {
-			field = name + "." + typeErr.Field
-		}
-		return invalidRequest().
-			WithDetail("A request field has the wrong type.").
-			WithFieldProblems(FieldProblem{
-				Field:   field,
-				Code:    "INVALID_TYPE",
-				Message: "httpx.invalid_type",
-				Detail:  "The field has the wrong type.",
-			})
-	}
-	return invalidRequest().
-		WithDetail("A request field could not be decoded.").
-		WithFieldProblems(FieldProblem{
-			Field:   name,
-			Code:    "INVALID_VALUE",
-			Message: "httpx.invalid_value",
-			Detail:  "The field could not be decoded.",
-		})
-}
-
-// decodeProblem converts a decoding failure into a 400 or 413 problem with a
-// stable code and no internal error text. Field-level entries name what could
-// not be decoded and are never filled with the offending value.
-func decodeProblem(err error) *Problem {
-	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-		return NewProblem(http.StatusRequestEntityTooLarge, "REQUEST_ENTITY_TOO_LARGE", "Request Entity Too Large").
-			WithDetail("The request body exceeds the configured limit.").
-			WithFieldProblems(FieldProblem{
-				Field:   "body",
-				Code:    "TOO_LARGE",
-				Message: "httpx.too_large",
-				Detail:  "The request body exceeds the configured limit.",
-			})
-	}
-
-	if errors.Is(err, errTrailingData) {
-		return invalidRequest().
-			WithDetail("The request body must contain exactly one JSON value.").
-			WithFieldProblems(FieldProblem{
-				Field:   "body",
-				Code:    "TRAILING_DATA",
-				Message: "httpx.invalid_json",
-				Detail:  "The request body must contain exactly one JSON value.",
-			})
-	}
-
-	if typeErr, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
-		field := typeErr.Field
-		if field == "" {
-			field = "body"
-		}
-		return invalidRequest().
-			WithDetail("A request field has the wrong type.").
-			WithFieldProblems(FieldProblem{
-				Field:   field,
-				Code:    "INVALID_TYPE",
-				Message: "httpx.invalid_type",
-				Detail:  "The field has the wrong type.",
-			})
-	}
-
-	if _, ok := errors.AsType[*json.SyntaxError](err); ok {
-		return invalidRequest().
-			WithDetail("The request body is not valid JSON.").
-			WithFieldProblems(FieldProblem{
-				Field:   "body",
-				Code:    "INVALID_JSON",
-				Message: "httpx.invalid_json",
-				Detail:  "The request body is not valid JSON.",
-			})
-	}
-
-	if field, ok := unknownField(err); ok {
-		return invalidRequest().
-			WithDetail("The request body contains a field this endpoint does not accept.").
-			WithFieldProblems(FieldProblem{
-				Field:   field,
-				Code:    "UNKNOWN_FIELD",
-				Message: "httpx.unknown_field",
-				Detail:  "The field is not part of the request DTO.",
-			})
-	}
-
-	return invalidRequest().
-		WithDetail("The request body could not be decoded.").
-		WithFieldProblems(FieldProblem{
-			Field:   "body",
-			Code:    "INVALID_JSON",
-			Message: "httpx.invalid_json",
-			Detail:  "The request body could not be decoded.",
-		})
-}
-
 func invalidRequest() *Problem {
 	return NewProblem(http.StatusBadRequest, "INVALID_REQUEST", "Invalid request")
 }
 
 // validationProblem maps every validator violation to one field entry. The
-// mapping copies the path, rule, message key and rule text; the value that
-// failed is never copied.
+// mapping copies the path, rule, message key and rule detail verbatim. Rule
+// detail supplied by the validator can contain the rejected value.
 func validationProblem(violations validator.Violations) *Problem {
 	problem := NewProblem(http.StatusUnprocessableEntity, "VALIDATION_FAILED", "Validation failed").
 		WithDetail("One or more fields are invalid.")
 	for _, violation := range violations {
-		problem = problem.WithFieldProblems(FieldProblem{
+		problem.Errors = append(problem.Errors, FieldProblem{
 			Field:   string(violation.Path),
 			Code:    violation.Rule,
 			Message: string(violation.Message),
@@ -522,18 +271,3 @@ func validationProblem(violations validator.Violations) *Problem {
 	}
 	return problem
 }
-
-// unknownField recovers the field name from encoding/json's unknown-field
-// error. The standard library exposes no typed error for this case.
-func unknownField(err error) (string, bool) {
-	const prefix = `json: unknown field `
-	message := err.Error()
-	if !strings.HasPrefix(message, prefix) {
-		return "", false
-	}
-	return strings.Trim(message[len(prefix):], `"`), true
-}
-
-// errTrailingData reports a second JSON value after the first. It carries no
-// detail beyond the fact, so it is safe to render.
-var errTrailingData = errors.New("httpx: unexpected data after the JSON body")

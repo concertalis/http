@@ -313,8 +313,11 @@ func TestEmbeddedBodyBindingMatchesEncodingJSON(t *testing.T) {
 		{name: "invalid tag name falls back", body: `{"Weird":"w","name":"n"}`, check: func(t *testing.T, body string) {
 			embCompareBodyWithEncodingJSON[embInvalidTagOuter](t, body)
 		}},
-		{name: "case insensitive folded field", body: `{"STREET":"s","Name":"n"}`, check: func(t *testing.T, body string) {
-			embCompareBodyWithEncodingJSON[embValueOuter](t, body)
+		{name: "case must match", body: `{"STREET":"s","Name":"n"}`, check: func(t *testing.T, body string) {
+			_, status, response := embBindThroughRouter[embValueOuter](t, body)
+			if status != http.StatusBadRequest {
+				t.Fatalf("got %d %s, want 400 for wrong-case fields", status, response)
+			}
 		}},
 		{name: "self embedding absent pointer", body: `{"name":"n"}`, check: func(t *testing.T, body string) {
 			embCompareBodyWithEncodingJSON[embSelf](t, body)
@@ -453,6 +456,7 @@ func TestEmbeddedFieldsBindEverySource(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodPost, "/org/acme/items?page=2&limit=10", strings.NewReader(`{"note":"hi","name":"Ada"}`))
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Request-ID", "req-1")
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)

@@ -181,6 +181,7 @@ type Route struct {
 func (r *Route) Name(name string) *Route
 func (r *Route) HandlerSymbol(symbol string) *Route
 func (r *Route) Status(code int) *Route
+func (r *Route) MaxBodyBytes(n int64) *Route
 func (r *Route) RequirePermission(permission string) *Route
 func (r *Route) RatePolicy(policy string) *Route
 func (r *Route) Use(specs ...MiddlewareSpec) *Route
@@ -193,7 +194,7 @@ func (r *Route) Descriptor() RouteDescriptor
 type Response interface {
     StatusCode() int
     Header() http.Header
-    WriteTo(w http.ResponseWriter) error
+    WriteTo(ctx context.Context, w http.ResponseWriter) error
 }
 
 type JSONResponse struct {
@@ -205,7 +206,7 @@ type JSONResponse struct {
 func JSON(status int, body any) *JSONResponse
 func (r *JSONResponse) StatusCode() int
 func (r *JSONResponse) Header() http.Header
-func (r *JSONResponse) WriteTo(w http.ResponseWriter) error
+func (r *JSONResponse) WriteTo(ctx context.Context, w http.ResponseWriter) error
 
 type HTMLResponse struct {
     Headers http.Header
@@ -216,7 +217,7 @@ type HTMLResponse struct {
 func HTML(status int, body []byte) *HTMLResponse
 func (r *HTMLResponse) StatusCode() int
 func (r *HTMLResponse) Header() http.Header
-func (r *HTMLResponse) WriteTo(w http.ResponseWriter) error
+func (r *HTMLResponse) WriteTo(ctx context.Context, w http.ResponseWriter) error
 
 type RedirectResponse struct {
     Location string
@@ -226,7 +227,7 @@ type RedirectResponse struct {
 func Redirect(status int, location string) *RedirectResponse
 func (r *RedirectResponse) StatusCode() int
 func (r *RedirectResponse) Header() http.Header
-func (r *RedirectResponse) WriteTo(w http.ResponseWriter) error
+func (r *RedirectResponse) WriteTo(ctx context.Context, w http.ResponseWriter) error
 
 type StreamResponse struct {
     Body        io.Reader
@@ -238,7 +239,7 @@ type StreamResponse struct {
 func Stream(status int, contentType string, body io.Reader) *StreamResponse
 func (r *StreamResponse) StatusCode() int
 func (r *StreamResponse) Header() http.Header
-func (r *StreamResponse) WriteTo(w http.ResponseWriter) error
+func (r *StreamResponse) WriteTo(ctx context.Context, w http.ResponseWriter) error
 
 type Event struct {
     ID   string
@@ -253,14 +254,14 @@ type SSEResponse struct {
 func SSE(events <-chan Event) *SSEResponse
 func (r *SSEResponse) StatusCode() int
 func (r *SSEResponse) Header() http.Header
-func (r *SSEResponse) WriteTo(w http.ResponseWriter) error
+func (r *SSEResponse) WriteTo(ctx context.Context, w http.ResponseWriter) error
 
 type NoContentResponse struct{}
 
 func NoContent() *NoContentResponse
 func (r *NoContentResponse) StatusCode() int
 func (r *NoContentResponse) Header() http.Header
-func (r *NoContentResponse) WriteTo(w http.ResponseWriter) error
+func (r *NoContentResponse) WriteTo(ctx context.Context, w http.ResponseWriter) error
 
 type Upload struct {
     Open        func() (io.ReadCloser, error)
@@ -295,7 +296,7 @@ func (p *Problem) WithDetail(detail string) *Problem
 func (p *Problem) WithFieldProblems(problems ...FieldProblem) *Problem
 func (p *Problem) StatusCode() int
 func (p *Problem) Header() http.Header
-func (p *Problem) WriteTo(w http.ResponseWriter) error
+func (p *Problem) WriteTo(ctx context.Context, w http.ResponseWriter) error
 
 // --- Binding sources -----------------------------------------------------
 
@@ -393,16 +394,7 @@ func (e *ConfigError) Unwrap() error
 
 ### 4. Semantics the sketch does not carry
 
-**Configuration.** `Config` is passed once to `NewRouter`; there is no global and
-no package-level default router. `MaxBodyBytes` bounds every request body,
-`MaxUploadBytes` bounds a multipart upload, `RequestTimeout` sets a deadline on
-the request context, and `TrustedProxies` lists the CIDRs whose
-`X-Forwarded-For` and `X-Forwarded-Proto` headers are believed. A zero value
-means "unset": zero body limit means the `net/http` default applies, zero
-timeout means no added deadline, and an empty trusted-proxy list means forwarded
-headers are ignored. `CORS` is an explicit policy, and an empty
-`AllowedOrigins` means no CORS response headers are written at all rather than a
-wildcard.
+**Configuration.** `Config` is passed once to `NewRouter`. `MaxBodyBytes` bounds reads on matched typed and raw routes, with `Route.MaxBodyBytes` available for per-route overrides. Zero selects the library's 1 MiB default, a positive value sets the byte limit, and a negative value disables it. `MaxUploadBytes` is reserved for multipart binding. Zero `RequestTimeout` adds no deadline. With no trusted proxy CIDRs, forwarded headers are ignored; with no allowed CORS origins, no CORS headers are sent.
 
 The configured middleware wraps the named chain, in the order deadline, trusted
 proxy, CORS, global specs, route specs, handler:
@@ -411,19 +403,8 @@ proxy, CORS, global specs, route specs, handler:
   named middleware, and cancels the handler context. The transport writes no
   timeout response of its own; a handler that observes the cancellation decides
   what to return.
-- Each `TrustedProxies` entry must be a CIDR prefix. A bare address or an
-  unparseable entry is a `ConfigError` reported by `Validate`, never a panic and
-  never a silent skip. Forwarded headers are believed only when the immediate
-  peer is inside a listed prefix. The first `X-Forwarded-For` entry replaces
-  `RemoteAddr`, and an `http` or `https` `X-Forwarded-Proto` replaces the URL
-  scheme; any other value is ignored.
-- An origin is allowed by exact match or by an explicit `*`. With
-  `AllowCredentials` the request origin is echoed, because browsers reject `*`
-  together with credentials. A preflight request is answered with 204 only when
-  its origin, method and requested headers are all allowed; otherwise it falls
-  through to the router, so an unregistered `OPTIONS` surface reads as a normal
-  405. `Vary: Origin` is written whenever the request carries an `Origin`, and
-  `MaxAge` is rendered in seconds.
+- Each `TrustedProxies` entry must be a CIDR prefix. `Validate` reports malformed entries as configuration errors. Forwarded headers are consulted only from a listed immediate peer. Read `X-Forwarded-For` from right to left across header lines and take the first untrusted IP as `RemoteAddr`. If every hop is trusted, take the leftmost one. A malformed hop ends the search, and the last hop before it counts. For the scheme, use the rightmost `X-Forwarded-Proto` value if it is `http` or `https`. Ignore `X-Forwarded-Host`: many proxies pass a value from the client through. The nearest trusted proxy must append or overwrite its own scheme, and must append or overwrite the peer address it observed.
+- An origin is allowed by exact match or by an explicit `*` without credentials. `Validate` reports wildcard origins with credentials as a configuration error, and such a policy writes no CORS headers. A preflight request receives 204 only when the policy allows its origin, method and requested headers. Otherwise it falls through to the mux. `Vary: Origin` is written when an enabled policy sees `Origin`; `MaxAge` is rendered in seconds.
 
 Configuration-driven middleware has no per-route name, so it is not listed in
 `RouteDescriptor.Middleware`; the descriptor lists the printable named specs it
@@ -454,15 +435,9 @@ actually uses, in the fixed order path, query, header, body, multipart. A field
 of type `Upload` (or `[]Upload`) marks a multipart endpoint and sets
 `SourceMultipart`.
 
-Decoding reads exactly one JSON object, rejects unknown fields, rejects trailing
-data, applies `MaxBodyBytes` before decoding, and never queries a database.
-Path, query and header values are parsed into string, bool, integer, unsigned,
-float, `time.Duration`, `time.Time` and slices of those; a value that does not
-parse is a 400 problem naming the field, not a panic. A field whose source is
-absent keeps its DTO zero value; the binder never invents one. Multipart
-decoding is not part of this wave: a DTO that declares `Upload` is described
-with `SourceMultipart`, and a request to such a route is answered with a 501
-`NOT_IMPLEMENTED` problem rather than a silently zero `Upload`.
+The binder uses `encoding/json/v2` with v1 value conventions, exact member names by default, unknown-member rejection and duplicate-member rejection. A struct body decodes through a projection of its body fields, so JSON cannot fill path, query or header fields. Nested custom unmarshalers and explicit field options such as `case:ignore` can define their own matching semantics. Non-empty bodies require `application/json` or a `+json` media type and at most one JSON value. Problems list up to 20 top-level unknown names and note when more exist; a nested unknown name gets its full path. Raw handlers receive a `*http.MaxBytesError` if they read past the limit.
+
+Path, query and header values support strings, bools, integers, floats, `time.Duration`, `time.Time` and slices of those types. Malformed queries and values produce 400 problems. An absent field keeps its zero value. Multipart decoding is reserved: routes with `Upload` describe `SourceMultipart` but cannot bind uploads.
 
 The binding seam keeps the three facts `validator` needs in `Bindings`: for
 every field it observed, the source name (a tag value, or the JSON name of a
@@ -475,9 +450,7 @@ step over the decoded value and its bindings; the function builds
 returned `validator.Violation` maps to one `FieldProblem`: `Path` to `Field`,
 `Rule` to `Code`, the message key to `Message` and the rule text to `Detail`. A
 validation failure is a 422 `VALIDATION_FAILED` problem that lists every
-failing path in one response. `httpx` applies no business rule of its own;
-validation of business constraints belongs to `validator` at the application
-boundary.
+failing path in one response. Rule detail is copied verbatim and may include the rejected value. `Validate` rejects binding names shared by different sources, path fields missing from the current route's pattern (even when its DTO is shared), unsupported transport field types, explicit status codes outside 100 to 599 and mismatched `ValidateWith` input types. A mismatched validator produces a 500 if reached at runtime.
 
 **Responses.** A typed handler returns `(Out, error)`. If `Out` implements
 `Response`, that value is written as-is and controls status, headers and body.
@@ -490,21 +463,9 @@ unbounded reader, `SSE` for a `text/event-stream` channel, and `NoContent` for
 input counterpart for multipart; it exposes a file name, content type, size and
 an `Open` function the handler calls exactly once.
 
-**Middleware.** `Use` appends to an ordered list on the router; `Route.Use`
-appends to an ordered list on one route. Global middleware wraps the whole mux
-and route middleware wraps that route inside it, so a descriptor lists global
-names first and route names second, in execution order. Every middleware has a
-`Name`; an unnamed spec is a `RouteError` in `Validate`, because an inspectable
-order needs printable names. Standard `func(http.Handler) http.Handler` values
-are adapted as-is.
+**Middleware.** Configure `Router.Use` and `Route.Use` before the first request. The router builds the global chain once and each route builds its own chain once. Global middleware wraps the mux; route middleware wraps its route. Descriptors list the names in execution order. `Validate` reports unnamed specs as route errors.
 
-**Problems.** `Problem` is both the RFC 9457 body and a Go `error`. `NewProblem`
-sets type (`about:blank` by default), title, status and stable code.
-`WithDetail` adds developer-authored detail; `WithFieldProblems` adds field-level
-entries carrying their own stable codes. `WriteTo` writes
-`application/problem+json`, and `Error` renders only the code and title, so
-logging a problem never logs a payload. `Problem` implements `Response`, so a
-handler may return it as its value or as its error.
+**Problems.** `Problem` is both an RFC 9457 body and a Go `error`. `NewProblem` sets the type (`about:blank` by default), title, status and stable code. `WithDetail`, `WithFieldProblems` and `WithCause` return independent copies. `WriteTo` writes `application/problem+json`, and `Error` renders only the code and title. A handler can return a `Problem` as its value or error.
 
 **Descriptors.** `Descriptors` returns a copy sorted by name, then method, so
 two runs over the same registrations produce the same bytes. Every descriptor
@@ -521,19 +482,13 @@ one, and a zero `SourceRange` is legal and means "not statically located", never
 
 ### 5. Error model
 
-No function panics on input. Registration records problems instead of panicking,
-and `Router.Validate` returns them as a joined error. Every route problem
-matches `errors.Is(err, ErrInvalidRoute)`; every configuration problem matches
-`errors.Is(err, ErrInvalidConfig)`.
+Registration records problems instead of panicking on invalid configuration. `Router.Validate` returns joined errors; route problems match `ErrInvalidRoute` and configuration problems match `ErrInvalidConfig`. This check does not verify runtime handler behavior.
 
 A handler returns `error`. The transport writes a problem response in exactly
 four cases:
 
 1. The error is, or wraps, a `*Problem`: that problem is written unchanged.
-2. The error is a binding failure observed by the transport: a 400 problem with
-   code `INVALID_REQUEST` and field entries for what failed to decode, or a 413
-   problem with code `REQUEST_ENTITY_TOO_LARGE` when `MaxBodyBytes` was
-   exceeded.
+2. Binding failed: a 400 `INVALID_REQUEST` with field entries, a 413 `REQUEST_ENTITY_TOO_LARGE` when the route body limit is exceeded, a 415 `UNSUPPORTED_MEDIA_TYPE` for a missing or unsupported JSON media type, or a 501 `NOT_IMPLEMENTED` for unsupported multipart binding.
 3. The route's `ValidateWith` step reports `validator.Violations`: a 422
    problem with code `VALIDATION_FAILED` and one field entry per violation, so
    every failing path is listed in one response.
@@ -547,6 +502,8 @@ declared status only applies to a successful typed value. Domain errors stay in
 the domain: `httpx` does not invent an error taxonomy for another component's
 rules, and a domain error is mapped to a `Problem` by the handler or by an
 adapter that knows the domain.
+
+The mux retains its standard plain-text 404 and 405. Once the final response starts, a failed write is reported as `ErrResponseInterrupted` and the router panics with `http.ErrAbortHandler` so `net/http` aborts the response. Recovery middleware must let this sentinel pass through. Informational responses other than 101 do not commit the final response.
 
 ### 6. Allowed ecosystem dependencies
 
@@ -656,6 +613,8 @@ full multipart binding is still out of scope and the binding wave records that
 gap as a 501 rather than claiming it.
 
 ## Amendments
+
+- **Request binding and response lifecycle (Status: Accepted).** Supersedes the affected rules in sections 4 and 5 and the earlier error-reporting and body-limit amendments. The request decoder uses `encoding/json/v2`; response encoding stays on `encoding/json` for wire compatibility. Middleware is constructed once, proxy headers follow the trust boundary, raw bodies are limited, and binding and status errors are checked by `Validate`. The context-aware `Response.WriteTo` lets SSE stop on cancellation and flush headers and every event through `http.ResponseController`. SSE renders one `data:` field per CR, LF or CRLF-delimited line and rejects line breaks in names and IDs, plus NUL in IDs, before writing that event. A `Stream` closes its `io.Closer` body on every exit from `WriteTo`. Explicit responses append `Set-Cookie`, deduplicate `Vary` case-insensitively and replace other headers. Typed nil problems and responses become 500s. Explicit built-in response descriptors record known default statuses; application-defined responses can declare a status with `Route.Status`. `typeName` remains open: migration to full import paths would change published DTO identifiers and needs a separate decision.
 
 - **2026-12-02 — middleware wave.** Added `ErrInvalidConfig` and `ConfigError`,
   because an invalid `TrustedProxies` CIDR is a configuration problem rather

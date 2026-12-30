@@ -1,6 +1,7 @@
 package httpx
 
 import (
+	"net/http"
 	"reflect"
 	"slices"
 )
@@ -106,12 +107,21 @@ func describeRequest[In any]() RequestDescriptor {
 func describeResponse[Out any]() ResponseDescriptor {
 	t := reflect.TypeFor[Out]()
 	descriptor := ResponseDescriptor{
-		Statuses:    []int{200},
 		ErrorSchema: "application/problem+json",
 	}
 	if t.Implements(reflect.TypeFor[Response]()) {
+		switch t {
+		case reflect.TypeFor[*NoContentResponse]():
+			descriptor.Statuses = []int{http.StatusNoContent}
+		case reflect.TypeFor[*RedirectResponse]():
+			descriptor.Statuses = []int{http.StatusFound}
+		case reflect.TypeFor[*SSEResponse](), reflect.TypeFor[*JSONResponse](),
+			reflect.TypeFor[*HTMLResponse](), reflect.TypeFor[*StreamResponse]():
+			descriptor.Statuses = []int{http.StatusOK}
+		}
 		return descriptor
 	}
+	descriptor.Statuses = []int{http.StatusOK}
 	descriptor.DTO = typeName(t)
 	descriptor.ContentTypes = []string{"application/json"}
 	return descriptor

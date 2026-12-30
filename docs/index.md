@@ -5,7 +5,7 @@ problem responses and route descriptors over Go's `net/http`. It is for teams
 building Concertalis services that want the standard library underneath without
 stringly-typed handlers and responses.
 
-> **Status: v0.4.0.** The
+> **Status: v0.5.0.** The
 > [public contract ADR](adr/0001-public-contract.md) fixes the released surface,
 > and the [native-versus-Fuego ADR](adr/0002-native-vs-fuego.md) records why the
 > routing stack stays on `net/http`. The package README and the runnable
@@ -20,8 +20,7 @@ declare routes and answer requests with the standard library underneath.
   of stringly-typed maps.
 - **Middleware.** Composable request and response wrappers, with no global
   registry and no hidden I/O.
-- **Problem responses.** RFC 9457 problem details built from the shared
-  diagnostics vocabulary in `contracts`.
+- **Problem responses.** RFC 9457 problem details with stable codes and field errors. The `descriptor` package uses `contracts` for graph data.
 - **Route descriptors.** A description of what a router serves, which
   `intelligence` reads instead of guessing: route, DTO, handler and permission
   nodes with `handles`, `accepts`, `returns` and `authorizes` edges from
@@ -47,16 +46,11 @@ flowchart LR
     response --> writer["net/http ResponseWriter"]
 ```
 
-Every failure leaves by the same door: a binding error, a validation failure and a
-handler error all become one `*Problem`, so a single writer produces the RFC 9457
-body instead of three.
+Binding, validation and handler errors on typed routes use the same RFC 9457 writer. The standard mux still handles unmatched paths and methods with plain-text 404 and 405 responses.
 
 ## Body limit and Go version
 
-`Config.MaxBodyBytes` defaults to `DefaultMaxBodyBytes` (1 MiB) when zero, a
-positive value is the limit, and a negative value disables the limit explicitly.
-Set `MaxBodyBytes` as low as the application allows. Applications that accept
-request bodies over 1 MiB must set it explicitly.
+`Config.MaxBodyBytes` applies to typed and raw routes. `Route.MaxBodyBytes` overrides it for one route. Zero selects the 1 MiB default, a positive value is a byte limit, and a negative value disables the limit. Typed bodies require a JSON content type when non-empty. Raw handlers decide how to respond when reading the body returns `*http.MaxBytesError`.
 
 Build applications with Go 1.27.5 or later. Go 1.27.0 to 1.27.4 is affected by
 GO-2026-7038, where a crafted JSON body makes `encoding/json` build a very

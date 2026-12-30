@@ -91,6 +91,40 @@ func TestUnnamedMiddlewareFailsValidation(t *testing.T) {
 	}
 }
 
+func TestMiddlewareKeepsPerChainState(t *testing.T) {
+	t.Parallel()
+
+	once := MiddlewareSpec{Name: "once", Middleware: func(next http.Handler) http.Handler {
+		seen := false
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if seen {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			seen = true
+			next.ServeHTTP(w, r)
+		})
+	}}
+	for _, scope := range []string{"global", "route"} {
+		t.Run(scope, func(t *testing.T) {
+			router := NewRouter(Config{})
+			route := router.Handle(http.MethodGet, "/", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			if scope == "global" {
+				router.Use(once)
+			} else {
+				route.Use(once)
+			}
+			for _, want := range []int{http.StatusNoContent, http.StatusTooManyRequests} {
+				if got := serve(t, router, http.MethodGet, "/", "").Code; got != want {
+					t.Errorf("got %d, want %d", got, want)
+				}
+			}
+		})
+	}
+}
+
 // TestRequestPastDeadlineCancelsHandlerContext is the second acceptance
 // criterion: a request that outlives RequestTimeout has its handler context
 // canceled with context.DeadlineExceeded.
@@ -320,6 +354,29 @@ func TestCORSPreflightFallsThroughWhenMethodNotAllowed(t *testing.T) {
 	}
 }
 
+func TestCORSPreflightRejectsUnlistedHeader(t *testing.T) {
+	t.Parallel()
+
+	cfg := corsConfig(false)
+	router := NewRouter(cfg)
+	cfg.CORS.AllowedOrigins[0] = "https://other.test"
+	router.Handle(http.MethodPost, "/", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	req := httptest.NewRequest(http.MethodOptions, "/", nil)
+	req.Header.Set("Origin", "https://app.test")
+	req.Header.Set("Access-Control-Request-Method", http.MethodPost)
+	req.Header.Set("Access-Control-Request-Headers", "X-Tenant, X-Unlisted")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Access-Control-Allow-Headers") != "" {
+		t.Errorf("preflight got %d with headers %v, want 405 without allowed headers", rec.Code, rec.Header())
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://app.test" {
+		t.Errorf("router picked up the caller's altered origin list: %q", got)
+	}
+}
+
 func TestCORSWildcardIsExplicit(t *testing.T) {
 	t.Parallel()
 
@@ -339,12 +396,15 @@ func TestCORSWildcardIsExplicit(t *testing.T) {
 	credentialed.Get[emptyRequest, emptyResponse]("/thing", func(context.Context, emptyRequest) (emptyResponse, error) {
 		return emptyResponse{}, nil
 	}).Name("thing")
+	if err := credentialed.Validate(); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("credentialed wildcard: Validate = %v, want a config error", err)
+	}
 	req = httptest.NewRequest(http.MethodGet, "/thing", nil)
 	req.Header.Set("Origin", "https://anywhere.test")
 	rec = httptest.NewRecorder()
 	credentialed.ServeHTTP(rec, req)
-	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://anywhere.test" {
-		t.Errorf("credentialed wildcard must echo the origin: got %q", got)
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Errorf("invalid CORS policy must not allow an origin: got %q", got)
 	}
 }
 
@@ -381,6 +441,46 @@ func TestTrustedProxyRewritesClientAndScheme(t *testing.T) {
 
 	if got := rec.Body.String(); got != "203.0.113.9|https" {
 		t.Errorf("trusted peer request: got %q, want the forwarded client and scheme", got)
+	}
+}
+
+func TestTrustedProxyUsesRightmostTrustBoundary(t *testing.T) {
+	t.Parallel()
+
+	router := NewRouter(Config{TrustedProxies: []string{"10.0.0.0/8"}})
+	router.Handle(http.MethodGet, "/who", http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = w.Write([]byte(req.RemoteAddr + "|" + req.URL.Scheme + "|" + req.Host))
+	}))
+	for _, tc := range []struct {
+		name, proto, host, want string
+		forwarded               []string
+	}{
+		{
+			"nearest untrusted", "http, https", "inner.test, edge.test:443", "203.0.113.8|https|origin.test",
+			[]string{"192.0.2.7", "203.0.113.8, 10.1.2.3"},
+		},
+		{
+			"ignore earlier malformed", "https", "edge.test", "203.0.113.8|https|origin.test",
+			[]string{"invalid, 203.0.113.8"},
+		},
+		{
+			"malformed boundary and metadata", "http, ftp", "edge.test", "10.1.2.3|http|origin.test",
+			[]string{"203.0.113.8, invalid, 10.1.2.3"},
+		},
+		{"all trusted", "", "", "10.7.7.7|http|origin.test", []string{"10.7.7.7, 10.1.2.3"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://origin.test/who", nil)
+			req.RemoteAddr = "10.1.2.4:9876"
+			req.Header["X-Forwarded-For"] = tc.forwarded
+			req.Header.Set("X-Forwarded-Proto", tc.proto)
+			req.Header.Set("X-Forwarded-Host", tc.host)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if got := rec.Body.String(); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
