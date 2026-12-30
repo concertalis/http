@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 )
 
@@ -30,14 +31,8 @@ func parseTrustedProxies(values []string) ([]netip.Prefix, []error) {
 	return prefixes, errs
 }
 
-// trustedProxyMiddleware believes X-Forwarded-For and X-Forwarded-Proto only
-// when the immediate peer is in the configured prefix list. Untrusted peers
-// keep their own RemoteAddr and scheme, so a client cannot spoof either.
-//
-// A trusted request has its RemoteAddr replaced by the leftmost
-// X-Forwarded-For address, which is the original client as recorded by the
-// first proxy, and its URL scheme replaced by X-Forwarded-Proto. The forwarded
-// headers stay on the request for a downstream caller to inspect.
+// trustedProxyMiddleware consults forwarded fields only from a trusted peer.
+// The nearest proxy must append or overwrite its own scheme value.
 func trustedProxyMiddleware(prefixes []netip.Prefix) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -48,10 +43,10 @@ func trustedProxyMiddleware(prefixes []netip.Prefix) Middleware {
 			}
 
 			clone := req.Clone(req.Context())
-			if client, ok := forwardedClient(req.Header.Values("X-Forwarded-For")); ok {
+			if client, ok := forwardedClient(req.Header.Values("X-Forwarded-For"), prefixes); ok {
 				clone.RemoteAddr = client.String()
 			}
-			switch proto := strings.ToLower(strings.TrimSpace(req.Header.Get("X-Forwarded-Proto"))); proto {
+			switch proto := strings.ToLower(lastForwarded(req.Header.Values("X-Forwarded-Proto"))); proto {
 			case "http", "https":
 				clone.URL.Scheme = proto
 			}
@@ -83,22 +78,29 @@ func trusted(peer netip.Addr, prefixes []netip.Prefix) bool {
 	return false
 }
 
-// forwardedClient returns the first address in the X-Forwarded-For list. The
-// list may arrive as several header lines; they are read in order, which is
-// also the order proxies append to.
-func forwardedClient(lines []string) (netip.Addr, bool) {
-	for _, line := range lines {
-		for value := range strings.SplitSeq(line, ",") {
-			value = strings.TrimSpace(value)
-			if value == "" {
-				continue
-			}
-			address, err := netip.ParseAddr(strings.Trim(value, "[]"))
-			if err != nil {
-				return netip.Addr{}, false
-			}
-			return address, true
+// forwardedClient reads the hops from the nearest one outwards and returns the
+// first untrusted address. A malformed hop hides who wrote the entries to its
+// left, so the last hop before it is the furthest one known.
+func forwardedClient(lines []string, prefixes []netip.Prefix) (netip.Addr, bool) {
+	hops := strings.Split(strings.Join(lines, ","), ",")
+	var client netip.Addr
+	for _, hop := range slices.Backward(hops) {
+		address, err := netip.ParseAddr(strings.Trim(strings.TrimSpace(hop), "[]"))
+		if err != nil {
+			break
+		}
+		client = address
+		if !trusted(address, prefixes) {
+			break
 		}
 	}
-	return netip.Addr{}, false
+	return client, client.IsValid()
+}
+
+func lastForwarded(lines []string) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	line := lines[len(lines)-1]
+	return strings.TrimSpace(line[strings.LastIndexByte(line, ',')+1:])
 }

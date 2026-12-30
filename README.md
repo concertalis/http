@@ -8,9 +8,9 @@ descriptors for the Concertalis ecosystem.
 The package clause is `httpx`, not `http`, so a consumer imports it beside
 `net/http` without an alias (see [ADR 0001](docs/adr/0001-public-contract.md)).
 
-> **Status: v0.4.0.** The public surface is fixed by
+> **Status: v0.5.0.** The public surface is fixed by
 > [the public contract ADR](docs/adr/0001-public-contract.md) and holds for the
-> 0.4 series. Until v1.0.0, a minor version may remove or rename an identifier or
+> 0.5 series. Until v1.0.0, a minor version may remove or rename an identifier or
 > change what an existing field means; the changelog and an ADR record each such
 > change. From v1.0.0 on, that needs a major version. The routing stack stays on
 > native `net/http` for the reasons recorded in
@@ -105,42 +105,24 @@ router := httpx.NewRouter(httpx.Config{
 `ExampleConfig_OnError` in [`example_test.go`](example_test.go) is the runnable
 version.
 
-`Problem.WithCause` attaches an underlying error that stays reachable through
-`errors.Is`, `errors.AsType` and `Problem.Unwrap`, but never reaches the client:
-the JSON body, `Error()`, headers and `fmt` formatting omit it. `Error()` and
-`%+v` show only the code and title, and `%#v` hides the cause. A success value
-or `JSONResponse` that JSON cannot encode is encoded before the status is sent,
-so it becomes the normal 500 and reaches `OnError` instead of a success with a
-broken body. Responses for 1xx, 204 and 304 send no body. A custom `Response`
-keeps `http.Hijacker` and `io.ReaderFrom`, and a `Flush` counts as the response
-starting, so a later error never writes a second response.
+`Problem.WithCause` returns a copy with a cause reachable through `errors.Is`, `errors.AsType` and `Problem.Unwrap`. The JSON body, `Error()`, headers and `fmt` formatting omit the cause. `WithDetail` and `WithFieldProblems` also return copies. JSON is encoded before the final status is sent, so a failed encode becomes a 500 and reaches `OnError`. Responses for 1xx, 204 and 304 send no body.
 
-## What v0.4.0 does
+A custom `Response` implements `WriteTo(context.Context, http.ResponseWriter) error`. Its writer supports `http.Hijacker` and `io.ReaderFrom`; a flush also starts the final response. After the final response starts, the router reports a write failure and panics with `http.ErrAbortHandler` so `net/http` can end the response. Recovery middleware must let that sentinel panic through. SSE flushes headers and each event through `http.ResponseController`; wrappers should expose `Unwrap` or support flushing directly.
+
+## What httpx does
 
 - **Typed routes.** `Get`, `Post`, `Put`, `Patch`, `Delete` carry their input and
   output DTOs as type arguments; `Handle` is the raw escape hatch. Patterns use
   the Go 1.22 `http.ServeMux` syntax, and `Validate` reports registration
   problems instead of panicking.
-- **Binding.** Path, query, header and JSON body fields are decoded from struct
-  tags, with unknown fields and trailing data rejected. `Bindings` records
-  whether each field was absent, null or present, so `validator` sees the same
-  three facts the request carried. `FieldOf(bindings, name, value)` turns that
-  presence and decoded value into a `validator.Field` without a `switch` at the
-  call site. Fields of embedded structs are promoted for every source following
-  `encoding/json`'s names, conflicts, embedded pointers and unexported embedded
-  type rules.
+- **Binding.** Path, query, header and JSON body fields come from their declared sources. A non-empty typed body requires `application/json` or a `+json` media type. JSON names are case-sensitive by default; duplicate names, unknown struct members and trailing data are rejected. Nested types with custom decoding or explicit matching options control their own field matching. The problem lists up to 20 unknown top-level names. `Bindings` records absent, null or present, including for promoted embedded fields. `FieldOf(bindings, name, value)` combines that presence with the decoded value for `validator`. Validation can copy a rule's detail into the response, so avoid including sensitive values in it.
 - **Responses.** A typed output is JSON-encoded, or an explicit `JSON`, `HTML`,
   `Redirect`, `Stream`, `SSE` or `NoContent` value controls the wire response.
   JSON is encoded before the status is sent, so an unencodable value becomes a
   500 rather than a success with a partial body. Responses for 1xx, 204 and 304
   send no body.
-- **Problems.** `Problem` is an RFC 9457 body and a Go error. Failures are
-  `application/problem+json` with stable codes and never carry a stack trace or
-  the original error text. `Error()` and `%+v` show only the code and title;
-  `WithCause` keeps the cause for logging through `OnError` and `Unwrap`
-  without exposing it in the response.
-- **Middleware.** Named specs in execution order, plus the configured deadline,
-  trusted-proxy and CORS middleware.
+- **Problems.** Typed route failures use `application/problem+json` with stable codes. The mux still writes its standard plain-text 404 and 405 responses. Raw handlers control their own error format.
+- **Middleware.** Call `Router.Use` and `Route.Use` before serving. Named middleware is built once per chain. Trusted proxies use the first untrusted address from the right of `X-Forwarded-For`; the nearest trusted proxy must append or overwrite its own `X-Forwarded-Proto`. `X-Forwarded-Host` is not used. Credentialed CORS requires explicit origins.
 - **Descriptors.** `Router.Descriptors` describes every route, including the
   handler name filled in from the registered function by default. An explicit
   `HandlerSymbol` always wins. The `descriptor` package projects routes into
@@ -172,7 +154,7 @@ object.
 
 ### Known limitations
 
-Multipart binding is described but not decoded in 0.4.0: a request to a route
+Multipart binding is described but not decoded in 0.5.0: a request to a route
 that declares `Upload` answers 501 `NOT_IMPLEMENTED`. `RequirePermission`
 records a requirement for inspection and enforces nothing; `security` enforces
 it. An empty permission or one with surrounding whitespace is a registration
@@ -187,10 +169,7 @@ components' work.
 
 ## Body limit and Go version
 
-`Config.MaxBodyBytes` defaults to `DefaultMaxBodyBytes` (1 MiB): zero applies
-that default, a positive value sets the limit, and a negative value disables it
-but has to be asked for. Set `MaxBodyBytes` as low as the application allows.
-Applications that accept request bodies over 1 MiB must set it explicitly.
+`Config.MaxBodyBytes` applies to typed and raw routes; use `Route.MaxBodyBytes` to override it for one route. Zero selects `DefaultMaxBodyBytes` (1 MiB), a positive value sets the limit, and a negative value disables it. Typed requests over the limit get a 413 problem. Raw handlers must handle `*http.MaxBytesError` from reading the body.
 
 Build applications with Go 1.27.5 or later. Go 1.27.0 to 1.27.4 is affected by
 GO-2026-7038, where a crafted JSON body makes `encoding/json` build a very

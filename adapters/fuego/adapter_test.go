@@ -81,13 +81,17 @@ func TestMountedRouterLimitsLargeBody(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	server.Mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/users", strings.NewReader(bodyAt(httpx.DefaultMaxBodyBytes))))
+	req := httptest.NewRequest(http.MethodPost, "/api/users", strings.NewReader(bodyAt(httpx.DefaultMaxBodyBytes)))
+	req.Header.Set("Content-Type", "application/json")
+	server.Mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /api/users at default limit status: got %d, want 200 (body %s)", rec.Code, preview(rec.Body.String()))
 	}
 
 	rec = httptest.NewRecorder()
-	server.Mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/users", strings.NewReader(bodyAt(httpx.DefaultMaxBodyBytes+1))))
+	req = httptest.NewRequest(http.MethodPost, "/api/users", strings.NewReader(bodyAt(httpx.DefaultMaxBodyBytes+1)))
+	req.Header.Set("Content-Type", "application/json")
+	server.Mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("POST /api/users over default limit status: got %d, want 413 (body %s)", rec.Code, preview(rec.Body.String()))
 	}

@@ -2,9 +2,11 @@ package httpx
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 )
 
 // FieldProblem is one field-level entry in a problem response. Code is a stable
@@ -42,12 +44,14 @@ func (p *Problem) Error() string {
 	return fmt.Sprintf("%s: %s", p.Code, p.Title)
 }
 
-// WithCause attaches the error behind a problem for logging through OnError.
+// WithCause returns a copy with the error attached for logging through OnError.
 // The cause is never written into the JSON, Error() or a header; it is reachable
 // only through Unwrap, and formatting a Problem omits it.
 func (p *Problem) WithCause(err error) *Problem {
-	p.cause = err
-	return p
+	out := *p
+	out.Errors = slices.Clone(p.Errors)
+	out.cause = err
+	return &out
 }
 
 // Unwrap returns the cause attached with WithCause, so errors.Is and
@@ -75,16 +79,19 @@ func (p Problem) Format(s fmt.State, verb rune) {
 	_, _ = fmt.Fprintf(s, fmt.FormatString(s, verb), safe)
 }
 
-// WithDetail sets developer-authored detail.
+// WithDetail returns a copy with developer-authored detail.
 func (p *Problem) WithDetail(detail string) *Problem {
-	p.Detail = detail
-	return p
+	out := *p
+	out.Errors = slices.Clone(p.Errors)
+	out.Detail = detail
+	return &out
 }
 
-// WithFieldProblems appends field-level entries.
+// WithFieldProblems returns a copy with additional field-level entries.
 func (p *Problem) WithFieldProblems(problems ...FieldProblem) *Problem {
-	p.Errors = append(p.Errors, problems...)
-	return p
+	out := *p
+	out.Errors = slices.Concat(p.Errors, problems)
+	return &out
 }
 
 // StatusCode reports the problem status, which is authoritative for the
@@ -102,7 +109,7 @@ func (p *Problem) Header() http.Header {
 }
 
 // WriteTo writes application/problem+json.
-func (p *Problem) WriteTo(w http.ResponseWriter) error {
+func (p *Problem) WriteTo(_ context.Context, w http.ResponseWriter) error {
 	var buffer bytes.Buffer
 	if err := json.NewEncoder(&buffer).Encode(p); err != nil {
 		return err
@@ -116,10 +123,10 @@ func (p *Problem) WriteTo(w http.ResponseWriter) error {
 	return err
 }
 
-// writeInternalError writes the fixed 500 problem. It deliberately ignores the
-// original error: an injected logger is the caller's business.
-func writeInternalError(w http.ResponseWriter) {
-	_ = NewProblem(http.StatusInternalServerError, "INTERNAL_ERROR", "Internal Server Error").
-		WithDetail("The server could not complete the request.").
-		WriteTo(w)
+func (r *Router) writeInternalError(ctx context.Context, route *Route, w http.ResponseWriter) {
+	problem := NewProblem(http.StatusInternalServerError, "INTERNAL_ERROR", "Internal Server Error").
+		WithDetail("The server could not complete the request.")
+	if err := problem.WriteTo(ctx, w); err != nil {
+		r.abortResponse(ctx, route, problem, err)
+	}
 }

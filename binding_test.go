@@ -3,12 +3,14 @@ package httpx
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/concertalis/validator"
 )
@@ -91,6 +93,148 @@ type validatedRequest struct {
 	Email string `json:"email"`
 }
 
+func TestBodyCannotBindTransportFields(t *testing.T) {
+	t.Parallel()
+
+	router := NewRouter(Config{})
+	router.Post("/bind/{id...}", func(_ context.Context, in bindRequestDTO) (emptyResponse, error) {
+		t.Errorf("handler unexpectedly ran with transport fields ID=%q, Page=%d, Match=%q", in.ID, in.Page, in.Match)
+		return emptyResponse{}, nil
+	})
+	for _, tc := range []struct{ field, body string }{
+		{"ID", `{"ID":"body"}`},
+		{"Page", `{"Page":7}`},
+		{"Match", `{"Match":"body"}`},
+	} {
+		rec := serve(t, router, http.MethodPost, "/bind/", tc.body)
+		var problem Problem
+		if err := json.Unmarshal(rec.Body.Bytes(), &problem); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusBadRequest || len(problem.Errors) != 1 ||
+			problem.Errors[0].Field != tc.field || problem.Errors[0].Code != "UNKNOWN_FIELD" {
+			t.Errorf("%s: got %d %s, want an unknown-field problem", tc.field, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestStrictJSONBody(t *testing.T) {
+	t.Parallel()
+
+	type item struct {
+		Name string `json:"name"`
+	}
+	type input struct {
+		Item item          `json:"item"`
+		Wait time.Duration `json:"wait"`
+		ID   int64         `json:"id,string"`
+	}
+	router := NewRouter(Config{})
+	router.Post("/", func(_ context.Context, in input) (input, error) { return in, nil })
+	router.Post("/slice", func(_ context.Context, in []item) ([]item, error) { return in, nil })
+	router.Post("/map", func(_ context.Context, in map[string]item) (map[string]item, error) { return in, nil })
+
+	for _, tc := range []struct{ name, path, body, field, code string }{
+		{"case", "/", `{"ID":"7"}`, "ID", "UNKNOWN_FIELD"},
+		{"duplicate", "/", `{"id":"7","id":null}`, "body", "INVALID_JSON"},
+		{"nested duplicate", "/", `{"item":{"name":"first","name":"second"}}`, "body", "INVALID_JSON"},
+		{"nested unknown", "/", `{"item":{"extra":1}}`, "item.extra", "UNKNOWN_FIELD"},
+		{"non-JSON whitespace", "/", "\v{}", "body", "INVALID_JSON"},
+		{"slice unknown", "/slice", `[{"extra":1}]`, "0.extra", "UNKNOWN_FIELD"},
+		{"map unknown", "/map", `{"key":{"extra":1}}`, "key.extra", "UNKNOWN_FIELD"},
+		{"slice trailing", "/slice", `[] []`, "body", "TRAILING_DATA"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := serve(t, router, http.MethodPost, tc.path, tc.body)
+			var problem Problem
+			if err := json.Unmarshal(rec.Body.Bytes(), &problem); err != nil {
+				t.Fatal(err)
+			}
+			if rec.Code != http.StatusBadRequest || problem.Code != "INVALID_REQUEST" ||
+				len(problem.Errors) != 1 || problem.Errors[0].Field != tc.field || problem.Errors[0].Code != tc.code {
+				t.Fatalf("got %d %s, want %s on %q", rec.Code, rec.Body, tc.code, tc.field)
+			}
+		})
+	}
+	rec := serve(t, router, http.MethodPost, "/", `{"id":"7","wait":10}`)
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"item":{"name":""},"wait":10,"id":"7"}` {
+		t.Fatalf("tag and duration: got %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestJSONContentType(t *testing.T) {
+	t.Parallel()
+
+	router := NewRouter(Config{})
+	router.Post("/", func(context.Context, presenceRequest) (emptyResponse, error) { return emptyResponse{}, nil })
+	for _, tc := range []struct {
+		contentType, body string
+		status            int
+	}{
+		{"", "{}", http.StatusUnsupportedMediaType},
+		{"text/plain", "{}", http.StatusUnsupportedMediaType},
+		{"application/json; charset=utf-8", "{}", http.StatusOK},
+		{"application/vnd.example+json", "{}", http.StatusOK},
+		{"", "", http.StatusOK},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
+		if tc.contentType != "" {
+			req.Header.Set("Content-Type", tc.contentType)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != tc.status {
+			t.Errorf("type %q, body %q: got %d, want %d", tc.contentType, tc.body, rec.Code, tc.status)
+		}
+	}
+}
+
+func TestUnknownFieldListIsBounded(t *testing.T) {
+	t.Parallel()
+
+	router := NewRouter(Config{})
+	router.Post("/", func(context.Context, presenceRequest) (emptyResponse, error) { return emptyResponse{}, nil })
+	rec := unknownFieldsRequest(router, unknownFieldsBody(25, 0))
+	var problem Problem
+	if err := json.Unmarshal(rec.Body.Bytes(), &problem); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusBadRequest || len(problem.Errors) != 20 || !strings.Contains(problem.Detail, "more") {
+		t.Fatalf("got %d with %d entries and detail %q", rec.Code, len(problem.Errors), problem.Detail)
+	}
+}
+
+func BenchmarkUnknownFieldsBody(b *testing.B) {
+	router := NewRouter(Config{})
+	router.Post("/", func(context.Context, presenceRequest) (emptyResponse, error) { return emptyResponse{}, nil })
+	body := unknownFieldsBody(0, DefaultMaxBodyBytes-20)
+	b.SetBytes(int64(len(body)))
+	b.ReportAllocs()
+	var size int
+	for b.Loop() {
+		size = unknownFieldsRequest(router, body).Body.Len()
+	}
+	b.ReportMetric(float64(size), "response-B")
+}
+
+func unknownFieldsBody(count, size int) string {
+	var body strings.Builder
+	body.WriteString(`{"_":0`)
+	for i := 0; i < count || body.Len() < size; i++ {
+		fmt.Fprintf(&body, `,"%x":0`, i)
+	}
+	body.WriteByte('}')
+	return body.String()
+}
+
+func unknownFieldsRequest(router *Router, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	return rec
+}
+
 func TestBindingReadsEverySource(t *testing.T) {
 	t.Parallel()
 
@@ -104,6 +248,7 @@ func TestBindingReadsEverySource(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodPatch, "/bind/42?page=2&tag=a&tag=b", strings.NewReader(`{"note":"hi","age":7}`))
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("If-Match", "v1")
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
@@ -312,6 +457,7 @@ func TestStreamedBodyWithoutContentLengthIsLimited(t *testing.T) {
 				{name: "over limit", size: DefaultMaxBodyBytes + 1, status: http.StatusRequestEntityTooLarge},
 			} {
 				req := httptest.NewRequest(http.MethodPost, "/body", streamBodyReader{reader: strings.NewReader(test.body(t, tc.size))})
+				req.Header.Set("Content-Type", "application/json")
 				if req.ContentLength >= 0 || req.Header.Get("Content-Length") != "" {
 					t.Fatalf("%s: test setup carries Content-Length %d header %q", tc.name, req.ContentLength, req.Header.Get("Content-Length"))
 				}
@@ -378,7 +524,7 @@ func TestInvalidFieldNamesThePath(t *testing.T) {
 	t.Parallel()
 
 	router := NewRouter(Config{})
-	router.Post[bindRequestDTO, bindRequestDTO]("/typed", func(_ context.Context, in bindRequestDTO) (bindRequestDTO, error) {
+	router.Post[bindRequestDTO, bindRequestDTO]("/typed/{id}", func(_ context.Context, in bindRequestDTO) (bindRequestDTO, error) {
 		return in, nil
 	}).Name("typed")
 
@@ -386,7 +532,7 @@ func TestInvalidFieldNamesThePath(t *testing.T) {
 		t.Fatalf("Validate: %v", err)
 	}
 
-	rec := serve(t, router, http.MethodPost, "/typed", `{"age":"not a number"}`)
+	rec := serve(t, router, http.MethodPost, "/typed/7", `{"age":"not a number"}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid field status: got %d, want 400 (body %s)", rec.Code, rec.Body.String())
 	}
@@ -406,7 +552,7 @@ func TestInvalidQueryValueNamesTheField(t *testing.T) {
 	t.Parallel()
 
 	router := NewRouter(Config{})
-	router.Get[bindRequestDTO, bindRequestDTO]("/typed", func(_ context.Context, in bindRequestDTO) (bindRequestDTO, error) {
+	router.Get[bindRequestDTO, bindRequestDTO]("/typed/{id}", func(_ context.Context, in bindRequestDTO) (bindRequestDTO, error) {
 		return in, nil
 	}).Name("typed")
 
@@ -414,16 +560,23 @@ func TestInvalidQueryValueNamesTheField(t *testing.T) {
 		t.Fatalf("Validate: %v", err)
 	}
 
-	rec := serve(t, router, http.MethodGet, "/typed?page=not-a-number", "")
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("invalid query status: got %d, want 400 (body %s)", rec.Code, rec.Body.String())
-	}
-	var problem Problem
-	if err := json.Unmarshal(rec.Body.Bytes(), &problem); err != nil {
-		t.Fatalf("decode problem: %v", err)
-	}
-	if len(problem.Errors) != 1 || problem.Errors[0].Field != "page" || problem.Errors[0].Code != "INVALID_VALUE" {
-		t.Errorf("invalid query entries: got %+v", problem.Errors)
+	for _, tc := range []struct{ query, field string }{
+		{"page=not-a-number", "page"},
+		{"page=9223372036854775808", "page"},
+		{"page=%zz", "query"},
+	} {
+		rec := serve(t, router, http.MethodGet, "/typed/7?"+tc.query, "")
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: got %d, want 400 (body %s)", tc.query, rec.Code, rec.Body)
+			continue
+		}
+		var problem Problem
+		if err := json.Unmarshal(rec.Body.Bytes(), &problem); err != nil {
+			t.Fatal(err)
+		}
+		if len(problem.Errors) != 1 || problem.Errors[0].Field != tc.field || problem.Errors[0].Code != "INVALID_VALUE" {
+			t.Errorf("%s: invalid query entries: got %+v", tc.query, problem.Errors)
+		}
 	}
 }
 
@@ -643,5 +796,35 @@ func TestMultipartBindingIsExplicitlyNotImplemented(t *testing.T) {
 	}
 	if problem.Code != "NOT_IMPLEMENTED" {
 		t.Errorf("multipart problem code: got %q", problem.Code)
+	}
+}
+
+func TestValidateReportsMalformedJSONTags(t *testing.T) {
+	t.Parallel()
+
+	type nested struct {
+		Name string `json:"-,"` //nolint:staticcheck // The malformed tag is the subject of the test.
+	}
+	type tree struct {
+		Name string `json:"name,omitempty"`
+		Kids []tree `json:"kids"`
+	}
+	for name, tc := range map[string]struct {
+		register func(*Router)
+		wantErr  bool
+	}{
+		"nested in a map": {wantErr: true, register: func(r *Router) {
+			r.Post[struct{ Items map[string][]*nested }, emptyResponse]("/x", nil)
+		}},
+		"list input":     {wantErr: true, register: func(r *Router) { r.Post[[]nested, emptyResponse]("/x", nil) }},
+		"recursive type": {register: func(r *Router) { r.Post[tree, emptyResponse]("/x", nil) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			router := NewRouter(Config{})
+			tc.register(router)
+			if err := router.Validate(); strings.Contains(err.Error(), "malformed") != tc.wantErr {
+				t.Errorf("Validate = %v, want a malformed tag error: %t", err, tc.wantErr)
+			}
+		})
 	}
 }

@@ -10,7 +10,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"reflect"
 	"slices"
+	"strings"
 )
 
 // ErrResponseInterrupted is wrapped by every error reported to OnError for a
@@ -24,7 +26,7 @@ var ErrResponseInterrupted = errors.New("httpx: response interrupted")
 type Response interface {
 	StatusCode() int
 	Header() http.Header
-	WriteTo(w http.ResponseWriter) error
+	WriteTo(ctx context.Context, w http.ResponseWriter) error
 }
 
 // responseError is what OnError receives when a handler returns an explicit
@@ -57,11 +59,15 @@ func statusAllowsBody(status int) bool {
 // value JSON cannot encode is reported to OnError and becomes the normal 500
 // before any status is sent; a Response.WriteTo failure is reported too, and
 // only becomes a 500 when the Response had not started writing. A failure
-// after the response started is reported wrapped in ErrResponseInterrupted.
+// after the response started aborts it with http.ErrAbortHandler.
 func (r *Router) writeOutput[Out any](ctx context.Context, w http.ResponseWriter, route *Route, out Out, status int) {
 	if response, ok := any(out).(Response); ok {
+		if value := reflect.ValueOf(response); value.Kind() == reflect.Pointer && value.IsNil() {
+			r.writeError(ctx, route, w, errors.New("httpx: nil response"))
+			return
+		}
 		tracker := &responseTracker{ResponseWriter: w}
-		if err := response.WriteTo(tracker); err != nil {
+		if err := response.WriteTo(ctx, tracker); err != nil {
 			if tracker.wroteHeader {
 				var original error
 				if response.StatusCode() >= 500 {
@@ -69,11 +75,10 @@ func (r *Router) writeOutput[Out any](ctx context.Context, w http.ResponseWriter
 				} else if responseErr, ok := any(out).(error); ok {
 					original = responseErr
 				}
-				r.reportError(ctx, route, interruptedError(original, err))
-				return
+				r.abortResponse(ctx, route, original, err)
 			}
 			r.reportError(ctx, route, err)
-			writeInternalError(w)
+			r.writeInternalError(ctx, route, w)
 			return
 		}
 		if response.StatusCode() >= 500 {
@@ -95,7 +100,7 @@ func (r *Router) writeOutput[Out any](ctx context.Context, w http.ResponseWriter
 		return
 	}
 	if _, err := w.Write(buffer.Bytes()); err != nil {
-		r.reportError(ctx, route, interruptedError(nil, err))
+		r.abortResponse(ctx, route, nil, err)
 	}
 }
 
@@ -107,7 +112,9 @@ type responseTracker struct {
 }
 
 func (t *responseTracker) WriteHeader(status int) {
-	t.wroteHeader = true
+	if status == http.StatusSwitchingProtocols || status >= 200 {
+		t.wroteHeader = true
+	}
 	t.ResponseWriter.WriteHeader(status)
 }
 
@@ -135,13 +142,17 @@ func (t *responseTracker) ReadFrom(r io.Reader) (int64, error) {
 	return io.Copy(t.ResponseWriter, r)
 }
 
-// Flush forwards to the underlying writer when it supports flushing, so SSE
-// keeps working through the tracker. Flushing starts the response.
 func (t *responseTracker) Flush() {
-	if flusher, ok := t.ResponseWriter.(http.Flusher); ok {
+	_ = t.FlushError()
+}
+
+// FlushError follows Unwrap chains and preserves the underlying flush error.
+func (t *responseTracker) FlushError() error {
+	err := http.NewResponseController(t.ResponseWriter).Flush()
+	if !errors.Is(err, http.ErrNotSupported) {
 		t.wroteHeader = true
-		flusher.Flush()
 	}
+	return err
 }
 
 // Unwrap exposes the underlying writer to http.ResponseController.
@@ -178,7 +189,7 @@ func (r *JSONResponse) Header() http.Header {
 }
 
 // WriteTo writes the response.
-func (r *JSONResponse) WriteTo(w http.ResponseWriter) error {
+func (r *JSONResponse) WriteTo(_ context.Context, w http.ResponseWriter) error {
 	var buffer bytes.Buffer
 	if err := json.NewEncoder(&buffer).Encode(r.Body); err != nil {
 		return err
@@ -202,7 +213,8 @@ type HTMLResponse struct {
 	Status  int
 }
 
-// HTML builds an HTML response.
+// HTML builds a response from rendered HTML. Use html/template to escape
+// untrusted values when rendering.
 func HTML(status int, body []byte) *HTMLResponse {
 	return &HTMLResponse{Status: status, Body: body, Headers: http.Header{}}
 }
@@ -224,7 +236,7 @@ func (r *HTMLResponse) Header() http.Header {
 }
 
 // WriteTo writes the response.
-func (r *HTMLResponse) WriteTo(w http.ResponseWriter) error {
+func (r *HTMLResponse) WriteTo(_ context.Context, w http.ResponseWriter) error {
 	copyHeaders(w.Header(), r.Header())
 	if w.Header().Get("Content-Type") == "" {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -233,7 +245,7 @@ func (r *HTMLResponse) WriteTo(w http.ResponseWriter) error {
 	if !statusAllowsBody(r.StatusCode()) {
 		return nil
 	}
-	_, err := w.Write(r.Body)
+	_, err := w.Write(r.Body) // #nosec G705 -- The caller supplies rendered HTML; escaping here would corrupt it.
 	return err
 }
 
@@ -262,7 +274,7 @@ func (r *RedirectResponse) Header() http.Header {
 }
 
 // WriteTo writes the redirect.
-func (r *RedirectResponse) WriteTo(w http.ResponseWriter) error {
+func (r *RedirectResponse) WriteTo(_ context.Context, w http.ResponseWriter) error {
 	copyHeaders(w.Header(), r.Header())
 	w.WriteHeader(r.StatusCode())
 	return nil
@@ -277,7 +289,8 @@ type StreamResponse struct {
 	Status      int
 }
 
-// Stream builds a streaming response.
+// Stream builds a streaming response. Writing the response takes ownership
+// of body if it implements io.Closer and closes it even if no body is sent.
 func Stream(status int, contentType string, body io.Reader) *StreamResponse {
 	return &StreamResponse{Status: status, ContentType: contentType, Body: body, Headers: http.Header{}}
 }
@@ -299,7 +312,14 @@ func (r *StreamResponse) Header() http.Header {
 }
 
 // WriteTo copies the stream to the response.
-func (r *StreamResponse) WriteTo(w http.ResponseWriter) error {
+func (r *StreamResponse) WriteTo(_ context.Context, w http.ResponseWriter) (err error) {
+	if closer, ok := r.Body.(io.Closer); ok {
+		defer func() {
+			if closeErr := closer.Close(); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+		}()
+	}
 	copyHeaders(w.Header(), r.Header())
 	if r.ContentType != "" && w.Header().Get("Content-Type") == "" {
 		w.Header().Set("Content-Type", r.ContentType)
@@ -308,7 +328,7 @@ func (r *StreamResponse) WriteTo(w http.ResponseWriter) error {
 	if r.Body == nil || !statusAllowsBody(r.StatusCode()) {
 		return nil
 	}
-	_, err := io.Copy(w, r.Body)
+	_, err = io.Copy(w, r.Body)
 	return err
 }
 
@@ -342,30 +362,63 @@ func (r *SSEResponse) Header() http.Header {
 	}
 }
 
-// WriteTo writes every event until the channel closes or the writer fails.
-func (r *SSEResponse) WriteTo(w http.ResponseWriter) error {
+// WriteTo flushes the headers, then writes and flushes events until the
+// request is canceled, the channel closes, or writing fails.
+func (r *SSEResponse) WriteTo(ctx context.Context, w http.ResponseWriter) error {
 	copyHeaders(w.Header(), r.Header())
 	w.WriteHeader(r.StatusCode())
-	flusher, _ := w.(http.Flusher)
-	for event := range r.Events {
-		if event.ID != "" {
-			if _, err := fmt.Fprintf(w, "id: %s\n", event.ID); err != nil {
+	controller := http.NewResponseController(w)
+	if err := controller.Flush(); err != nil {
+		return err
+	}
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return nil
+		case event, ok := <-r.Events:
+			if !ok {
+				return nil
+			}
+			if err := writeEvent(w, event); err != nil {
 				return err
 			}
-		}
-		if event.Name != "" {
-			if _, err := fmt.Fprintf(w, "event: %s\n", event.Name); err != nil {
+			if err := controller.Flush(); err != nil {
 				return err
 			}
-		}
-		if _, err := fmt.Fprintf(w, "data: %s\n\n", event.Data); err != nil {
-			return err
-		}
-		if flusher != nil {
-			flusher.Flush()
 		}
 	}
 	return nil
+}
+
+func writeEvent(w io.Writer, event Event) error {
+	if strings.ContainsAny(event.ID, "\r\n\x00") || strings.ContainsAny(event.Name, "\r\n") {
+		return errors.New("httpx: invalid SSE event ID or name")
+	}
+	if event.ID != "" {
+		if _, err := fmt.Fprintf(w, "id: %s\n", event.ID); err != nil {
+			return err
+		}
+	}
+	if event.Name != "" {
+		if _, err := fmt.Fprintf(w, "event: %s\n", event.Name); err != nil {
+			return err
+		}
+	}
+	data := event.Data
+	for {
+		i := bytes.IndexAny(data, "\r\n")
+		if i < 0 {
+			_, err := fmt.Fprintf(w, "data: %s\n\n", data)
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "data: %s\n", data[:i]); err != nil {
+			return err
+		}
+		if data[i] == '\r' && i+1 < len(data) && data[i+1] == '\n' {
+			i++
+		}
+		data = data[i+1:]
+	}
 }
 
 // NoContentResponse writes a 204 with no body.
@@ -387,7 +440,7 @@ func (r *NoContentResponse) Header() http.Header {
 }
 
 // WriteTo writes the status line only.
-func (r *NoContentResponse) WriteTo(w http.ResponseWriter) error {
+func (r *NoContentResponse) WriteTo(_ context.Context, w http.ResponseWriter) error {
 	w.WriteHeader(r.StatusCode())
 	return nil
 }
@@ -404,6 +457,23 @@ type Upload struct {
 
 func copyHeaders(dst, src http.Header) {
 	for key, values := range src {
-		dst[key] = slices.Clone(values)
+		key = http.CanonicalHeaderKey(key)
+		switch key {
+		case "Set-Cookie":
+			dst[key] = slices.Concat(dst[key], values)
+		case "Vary":
+			var combined []string
+			for _, line := range slices.Concat(dst[key], values) {
+				for value := range strings.SplitSeq(line, ",") {
+					value = strings.TrimSpace(value)
+					if value != "" && !containsFold(combined, value) {
+						combined = append(combined, value)
+					}
+				}
+			}
+			dst[key] = combined
+		default:
+			dst[key] = slices.Clone(values)
+		}
 	}
 }

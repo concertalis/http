@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // ErrInvalidRoute is wrapped by every registration problem.
@@ -48,7 +50,9 @@ type Router struct {
 	global     middlewareChain
 	configured []Middleware
 	routes     []*Route
+	serving    http.Handler
 	cfg        Config
+	serveOnce  sync.Once
 }
 
 // NewRouter builds an empty router. It never panics on configuration input:
@@ -62,12 +66,18 @@ func NewRouter(cfg Config) *Router {
 	}
 	trusted, errs := parseTrustedProxies(router.cfg.TrustedProxies)
 	router.errs = append(router.errs, errs...)
+	if invalidCredentialedCORS(router.cfg.CORS) {
+		router.errs = append(router.errs, &ConfigError{
+			Field: "CORS.AllowedOrigins", Value: "*", Problem: "wildcard origins cannot be used with credentials",
+		})
+	}
 	router.configured = configuredMiddleware(router.cfg, trusted)
 	return router
 }
 
 // Use appends global middleware in execution order. Global middleware wraps the
-// whole mux; route middleware wraps that route inside it.
+// whole mux; route middleware wraps that route inside it. Call Use before
+// serving the first request.
 func (r *Router) Use(specs ...MiddlewareSpec) {
 	r.global.append(specs...)
 }
@@ -106,6 +116,7 @@ func (r *Router) Handle(method, pattern string, h http.Handler) *Route {
 		pattern:         pattern,
 		response:        ResponseDescriptor{ErrorSchema: "application/problem+json"},
 		detectedHandler: handlerNameForHTTP(h),
+		maxBodyBytes:    r.cfg.MaxBodyBytes,
 	}
 	if h == nil {
 		r.errs = append(r.errs, &RouteError{Method: method, Pattern: pattern, Problem: "nil handler"})
@@ -122,14 +133,10 @@ func (r *Router) Handle(method, pattern string, h http.Handler) *Route {
 // global specs, route specs and finally the handler. The mux owns the pattern
 // semantics, so this is standard net/http matching, not a dialect.
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	handler := r.global.wrap(http.HandlerFunc(r.dispatch))
-	wrapConfigured(r.configured, handler).ServeHTTP(w, req)
-}
-
-// dispatch is the innermost handler: the mux, whose registered handlers apply
-// their route middleware before the typed handler runs.
-func (r *Router) dispatch(w http.ResponseWriter, req *http.Request) {
-	r.mux.ServeHTTP(w, req)
+	r.serveOnce.Do(func() {
+		r.serving = wrapConfigured(r.configured, r.global.wrap(r.mux))
+	})
+	r.serving.ServeHTTP(w, req)
 }
 
 // Descriptors returns a copy of every registered route descriptor, sorted by
@@ -152,9 +159,9 @@ func (r *Router) Descriptors() []RouteDescriptor {
 	return out
 }
 
-// Validate reports every registration problem recorded so far. A nil result
-// means the router is internally consistent. Every returned error matches
-// errors.Is(err, ErrInvalidRoute).
+// Validate checks route registration and configuration. It does not verify
+// runtime handler behavior. Route errors match ErrInvalidRoute and
+// configuration errors match ErrInvalidConfig.
 func (r *Router) Validate() error {
 	errs := slices.Clone(r.errs)
 	for _, route := range r.routes {
@@ -162,6 +169,13 @@ func (r *Router) Validate() error {
 			errs = append(errs, &RouteError{Method: route.method, Pattern: route.pattern, Problem: "method and pattern are required"})
 		}
 		errs = append(errs, route.middleware.validate(route)...)
+		errs = append(errs, route.validateBindings()...)
+		if route.validationErr != nil {
+			errs = append(errs, route.validationErr)
+		}
+		if err := route.statusError(); err != nil {
+			errs = append(errs, err)
+		}
 		for _, permission := range route.permissions {
 			switch {
 			case strings.TrimSpace(permission) == "":
@@ -187,6 +201,16 @@ func addRoute[In, Out any](r *Router, method, pattern string, h Handler[In, Out]
 		request:         describeRequest[In](),
 		response:        describeResponse[Out](),
 		detectedHandler: handlerNameForTyped(h),
+		inputType:       reflect.TypeFor[In](),
+		maxBodyBytes:    r.cfg.MaxBodyBytes,
+	}
+	input := route.inputType
+	for input.Kind() == reflect.Pointer {
+		input = input.Elem()
+	}
+	if input.Kind() == reflect.Struct {
+		route.fields = describeFields(input)
+		route.body = describeBody(input, route.fields)
 	}
 	if h == nil {
 		r.errs = append(r.errs, &RouteError{Method: method, Pattern: pattern, Problem: "nil handler"})
@@ -225,8 +249,25 @@ func (r *Router) register(route *Route) {
 			})
 		}
 	}()
-	r.mux.Handle(route.method+" "+route.pattern, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		route.withMiddleware().ServeHTTP(w, req)
+	handler := sync.OnceValue(func() http.Handler { return route.middleware.wrap(route.handler) })
+	r.mux.Handle(key, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if route.validationErr != nil {
+			r.writeError(req.Context(), route, w, route.validationErr)
+			return
+		}
+		if err := route.statusError(); err != nil {
+			r.writeError(req.Context(), route, w, err)
+			return
+		}
+		limit := route.maxBodyBytes
+		if limit == 0 {
+			limit = DefaultMaxBodyBytes
+		}
+		if limit > 0 && req.Body != nil && req.Body != http.NoBody {
+			req = req.WithContext(req.Context())
+			req.Body = http.MaxBytesReader(w, req.Body, limit)
+		}
+		handler().ServeHTTP(w, req)
 	}))
 }
 
@@ -234,16 +275,16 @@ func serveTyped[In, Out any](route *Route, h Handler[In, Out], w http.ResponseWr
 	ctx := req.Context()
 	if h == nil {
 		route.router.reportError(ctx, route, errNilHandler)
-		writeInternalError(w)
+		route.router.writeInternalError(ctx, route, w)
 		return
 	}
-	in, bindings, err := bindRequest[In](route, w, req)
+	in, bindings, err := bindRequest[In](route, req)
 	if err != nil {
 		route.router.writeError(ctx, route, w, err)
 		return
 	}
 	if route.validate != nil {
-		if violations := route.validate(in, bindings); len(violations) > 0 {
+		if violations := route.validate(&in, bindings); len(violations) > 0 {
 			route.router.writeError(ctx, route, w, validationProblem(violations))
 			return
 		}
@@ -274,15 +315,25 @@ func (r *Router) reportError(ctx context.Context, route *Route, err error) {
 	r.cfg.OnError(ctx, info, err)
 }
 
+func (r *Router) abortResponse(ctx context.Context, route *Route, original, writeErr error) {
+	r.reportError(ctx, route, interruptedError(original, writeErr))
+	panic(http.ErrAbortHandler)
+}
+
 // writeError renders a handler error as a problem response and reports 5xx
 // errors to OnError with the original error, including a wrapped *Problem. A
-// write failure after the response started is reported wrapped in
-// ErrResponseInterrupted, even for a 4xx problem.
+// write failure after the response started is reported as ErrResponseInterrupted
+// and aborts the response, even for a 4xx problem.
 func (r *Router) writeError(ctx context.Context, route *Route, w http.ResponseWriter, err error) {
 	if problem, ok := errors.AsType[*Problem](err); ok {
+		if problem == nil {
+			r.reportError(ctx, route, errors.New("httpx: nil *Problem error"))
+			r.writeInternalError(ctx, route, w)
+			return
+		}
 		status := problem.StatusCode()
 		tracker := &responseTracker{ResponseWriter: w}
-		writeErr := problem.WriteTo(tracker)
+		writeErr := problem.WriteTo(ctx, tracker)
 		if writeErr == nil {
 			if status >= 500 {
 				r.reportError(ctx, route, err)
@@ -294,19 +345,18 @@ func (r *Router) writeError(ctx context.Context, route *Route, w http.ResponseWr
 			if status >= 500 {
 				original = err
 			}
-			r.reportError(ctx, route, interruptedError(original, writeErr))
-			return
+			r.abortResponse(ctx, route, original, writeErr)
 		}
 		if status >= 500 {
 			r.reportError(ctx, route, err)
 		} else {
 			r.reportError(ctx, route, writeErr)
 		}
-		writeInternalError(w)
+		r.writeInternalError(ctx, route, w)
 		return
 	}
 	r.reportError(ctx, route, err)
-	writeInternalError(w)
+	r.writeInternalError(ctx, route, w)
 }
 
 // Route is a registered route and its mutable descriptor fields. Builder
@@ -314,7 +364,9 @@ func (r *Router) writeError(ctx context.Context, route *Route, w http.ResponseWr
 type Route struct {
 	handler         http.Handler
 	router          *Router
+	inputType       reflect.Type
 	validate        routeValidation
+	validationErr   *RouteError
 	method          string
 	name            string
 	pattern         string
@@ -324,9 +376,12 @@ type Route struct {
 	response        ResponseDescriptor
 	request         RequestDescriptor
 	middleware      middlewareChain
+	body            bodyShape
+	fields          []fieldBinding
 	permissions     []string
 	source          SourceRange
 	status          int
+	maxBodyBytes    int64
 	symbolSet       bool
 }
 
@@ -368,6 +423,13 @@ func (r *Route) Status(code int) *Route {
 	return r
 }
 
+// MaxBodyBytes overrides the router's request body limit for this route. Zero
+// selects DefaultMaxBodyBytes; a negative value disables the limit.
+func (r *Route) MaxBodyBytes(n int64) *Route {
+	r.maxBodyBytes = n
+	return r
+}
+
 // RequirePermission records an authorization requirement. It does not enforce
 // one; the security layer does. An empty permission or one with surrounding
 // whitespace is reported by Validate.
@@ -382,7 +444,8 @@ func (r *Route) RatePolicy(policy string) *Route {
 	return r
 }
 
-// Use appends route-scoped middleware in execution order.
+// Use appends route-scoped middleware in execution order. Call Use before
+// the router starts serving requests.
 func (r *Route) Use(specs ...MiddlewareSpec) *Route {
 	r.middleware.append(specs...)
 	return r
@@ -428,6 +491,13 @@ func (r *Route) middlewareNames() []string {
 	return out
 }
 
-func (r *Route) withMiddleware() http.Handler {
-	return r.middleware.wrap(r.handler)
+func (r *Route) invalid(problem string) *RouteError {
+	return &RouteError{Method: r.method, Pattern: r.pattern, Problem: problem}
+}
+
+func (r *Route) statusError() error {
+	if r.status != 0 && (r.status < 100 || r.status > 599) {
+		return r.invalid(fmt.Sprintf("invalid HTTP status %d", r.status))
+	}
+	return nil
 }

@@ -91,7 +91,7 @@ func configuredMiddleware(cfg Config, trusted []netip.Prefix) []Middleware {
 	if len(trusted) > 0 {
 		out = append(out, trustedProxyMiddleware(trusted))
 	}
-	if len(cfg.CORS.AllowedOrigins) > 0 {
+	if len(cfg.CORS.AllowedOrigins) > 0 && !invalidCredentialedCORS(cfg.CORS) {
 		out = append(out, corsMiddleware(cfg.CORS))
 	}
 	return out

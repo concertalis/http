@@ -25,7 +25,7 @@ A `func(http.Handler) http.Handler` wrapper with a printable name, applied globa
 
 ## Trusted proxy
 
-A CIDR prefix whose `X-Forwarded-For` and `X-Forwarded-Proto` headers the router believes when the immediate peer is inside it.
+A CIDR prefix identifying a trusted hop. The router uses forwarded headers only when the immediate peer is trusted. It scans `X-Forwarded-For` from the right and takes the rightmost scheme supplied by that proxy.
 
 ## DTO
 

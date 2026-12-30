@@ -12,9 +12,8 @@ import (
 // middleware is not installed at all, so no CORS header is ever written by
 // accident.
 //
-// An origin is allowed by exact match, or by an explicit "*" entry. With
-// credentials the response echoes the request origin, because a browser
-// rejects "*" together with credentials. A preflight request is answered with
+// An origin is allowed by exact match, or by an explicit "*" entry with
+// credentials disabled. A preflight request is answered with
 // 204 only when its origin, method and requested headers are all allowed;
 // otherwise the request falls through to the router, so an unregistered
 // OPTIONS surface reads as a normal 405 rather than a silent success.
@@ -41,7 +40,7 @@ func corsMiddleware(policy CORSPolicy) Middleware {
 			}
 
 			allowedOrigin := origin
-			if allowAnyOrigin && !policy.AllowCredentials {
+			if allowAnyOrigin {
 				allowedOrigin = "*"
 			}
 			header.Set("Access-Control-Allow-Origin", allowedOrigin)
@@ -77,6 +76,10 @@ func corsMiddleware(policy CORSPolicy) Middleware {
 			w.WriteHeader(http.StatusNoContent)
 		})
 	}
+}
+
+func invalidCredentialedCORS(policy CORSPolicy) bool {
+	return policy.AllowCredentials && slices.Contains(policy.AllowedOrigins, "*")
 }
 
 func isPreflight(req *http.Request) bool {

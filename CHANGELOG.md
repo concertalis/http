@@ -6,6 +6,26 @@ to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-30
+
+### Changed
+
+- Typed request bodies require `Content-Type: application/json` or a `+json` media type when non-empty. The decoder matches JSON member names exactly by default and rejects duplicates and unknown struct members. JSON tags such as `json:"id,string"` now apply to requests. The response encoder is unchanged.
+- Raw routes now get the same request body limit as typed routes. Use `Route.MaxBodyBytes` for exceptions. A raw handler receives `*http.MaxBytesError` when it reads past the limit and decides how to respond.
+- `Response.WriteTo` takes a request context. `Stream` closes an `io.Closer` body, and SSE flushes headers and each event, stops on cancellation and safely frames multiline data. Failed writes after the final response starts report the error and abort the response.
+- Middleware is built once. Explicit response headers append cookies, deduplicate `Vary` and replace other headers. `Problem.WithCause`, `WithDetail` and `WithFieldProblems` return independent copies.
+- Trusted proxies use the nearest untrusted hop in `X-Forwarded-For` and the nearest proxy's scheme. `Validate` rejects wildcard CORS with credentials.
+
+### Fixed
+
+- `Validate` reports incompatible validator types, path tags absent from the route pattern, conflicting names across binding sources, unsupported transport field types, malformed `json` tags and invalid status codes. A mismatched validator also produces a 500 if the route is served without validation.
+- Typed nil problems and responses become 500s. Early Hints leave the final status available. Explicit response descriptors use known status defaults rather than claiming 200 for a 204 or a redirect. Malformed queries return 400 instead of silently dropping parameters. Unknown top-level JSON names are listed up to 20 with an overflow notice.
+
+### Upgrade notes
+
+- Set the JSON media type and send exact, unique JSON names. Update custom responses and direct `WriteTo` calls to take a context. Recovery middleware must re-panic `http.ErrAbortHandler`. Capture the result of every `Problem.With...` call.
+- Finish middleware configuration before serving. Set route limits for larger raw uploads and handle limit errors there. Give each binding source a distinct name, check `Validate` before serving, and use explicit CORS origins when credentials are enabled. Make sure your nearest trusted proxy overwrites or appends its own `X-Forwarded-Proto`. `Validate` also reports `json` tags that `encoding/json/v2` refuses, such as a space after the comma. Event streams need a writer that can flush, directly or through `Unwrap`; otherwise the response is aborted.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added

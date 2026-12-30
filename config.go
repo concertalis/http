@@ -62,11 +62,12 @@ type Config struct {
 	// nil-handler error, a failed JSON encoding and an explicit 5xx Response.
 	// It also receives response write failures: a failure before the response
 	// started becomes the normal 500, while a failure after it started is
-	// wrapped in ErrResponseInterrupted and is reported even for a 4xx or
-	// success response. It may be called by many requests at once. The error is
+	// wrapped in ErrResponseInterrupted and reported before the router panics
+	// with http.ErrAbortHandler, even for a 4xx or success response.
+	// OnError may be called by many requests at once. The error is
 	// passed as the handler returned it, so errors.Is and errors.AsType work;
-	// RouteInfo names the route without the request path. Without OnError
-	// nothing changes.
+	// RouteInfo names the route without the request path. The response still
+	// aborts if OnError is nil.
 	OnError        func(ctx context.Context, route RouteInfo, err error)
 	TrustedProxies []string
 	CORS           CORSPolicy
